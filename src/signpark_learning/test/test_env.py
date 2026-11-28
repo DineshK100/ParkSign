@@ -1,0 +1,246 @@
+"""Checks for the 2D parking environment (run: python -m pytest src/signpark_learning/test -q)."""
+import math
+
+import numpy as np
+import pytest
+
+from signpark_gazebo.collision import car_polygon
+from signpark_learning.env import MAX_LEVEL, ParkingEnv
+from signpark_learning.sim import (CarState, ParkingSim, SimConfig, cast_rays, obstacle_segments,
+                                   scan_to_sectors, sector_angles, to_spot_frame, from_spot_frame)
+from signpark_navigation.maneuver import wrap
+
+CASES = [('perpendicular', 'head_in'), ('perpendicular', 'back_in'), ('parallel', 'parallel'), ('angled', 'angled')]
+
+
+def det_sim(seed=0):
+    sim = ParkingSim(SimConfig(randomize=False))
+    sim.seed(seed)
+    return sim
+
+
+# -- dynamics ---------------------------------------------------------------------------
+
+def test_turning_circle_matches_min_radius():
+    sim = det_sim()
+    sim.cfg.substeps = 10
+    ep = sim.make_episode(geometry='perpendicular')
+    ep.obs_set.collides = lambda poly: False       # open space
+    sim.reset(ep, CarState(0, 0, 0, 0.5, sim.car.max_steer))
+    sim.cmd_v = 0.5
+    pts = []
+    for _ in range(400):
+        sim.step([0.0, 1.0])
+        pts.append((sim.state.x, sim.state.y))
+    pts = np.array(pts)
+    r_expected = sim.car.min_turning_radius
+    # circle center is at (0, R) for a left turn from the origin heading +x
+    r = np.linalg.norm(pts - np.array([0.0, r_expected]), axis=1)
+    assert np.allclose(r, r_expected, atol=0.02)
+
+
+def test_speed_and_steer_limits():
+    sim = det_sim()
+    ep = sim.make_episode(geometry='perpendicular')
+    ep.obs_set.collides = lambda poly: False
+    sim.reset(ep, CarState(0, 0, 0, 0, 0))
+    for _ in range(100):
+        sim.step([1.0, 1.0])
+    assert sim.state.v == pytest.approx(sim.cfg.v_max)
+    assert sim.state.steer == pytest.approx(sim.car.max_steer)
+    for _ in range(100):
+        sim.step([-1.0, -1.0])
+    assert sim.state.v == pytest.approx(-sim.cfg.v_max_reverse)
+    assert sim.state.steer == pytest.approx(-sim.car.max_steer)
+
+
+def test_frames_roundtrip():
+    sim = det_sim()
+    for s in sim.layout.spots:
+        x, y, yaw = 3.0, -2.0, 0.7
+        back = from_spot_frame(s, *to_spot_frame(s, x, y, yaw))
+        assert np.allclose(back, (x, y, yaw))
+
+
+# -- geometry ----------------------------------------------------------------------------
+
+@pytest.mark.parametrize('randomize', [False, True])
+def test_goal_poses_are_collision_free(randomize):
+    sim = ParkingSim(SimConfig(randomize=randomize))
+    sim.seed(1)
+    for _ in range(60):
+        for geom, cls in CASES:
+            ep = sim.make_episode(geometry=geom, sign_class=cls)
+            sim.ep = ep
+            assert not sim.collides(*ep.goal), (ep.spot.id, cls)
+
+
+def test_occupied_spot_collides():
+    sim = det_sim(3)
+    ep = sim.make_episode(geometry='perpendicular', spot_id='P05', sign_class='head_in')
+    sim.ep = ep
+    occupied = [s for s in ep.lot.spots if s.occupied]
+    assert occupied
+    s = occupied[0]
+    g = (s.cx - sim.car.center_offset * math.cos(s.yaw), s.cy - sim.car.center_offset * math.sin(s.yaw), s.yaw)
+    assert sim.collides(*g)
+
+
+def test_cast_rays_square():
+    segs = obstacle_segments([(0, 0, 0, 4, 4, 'wall')])   # square from -2..2
+    d = cast_rays(0, 0, np.array([0, math.pi / 2, math.pi, -math.pi / 2, math.pi / 4]), segs, 10.0)
+    assert np.allclose(d, [2, 2, 2, 2, 2 * math.sqrt(2)])
+    assert cast_rays(5, 5, np.array([0.0]), segs, 10.0)[0] == 10.0
+
+
+def test_lidar_does_not_see_the_curb():
+    sim = det_sim()
+    ep = sim.make_episode(spot_id='L02', sign_class='parallel')
+    sim.reset(ep, CarState(*ep.goal, 0, 0))
+    rays = sim.lidar(noise=False)
+    # sectors pointing back-right (-115 / -125 deg in base_link) cross the curb ~1.5 m away, but the
+    # curb is invisible, so they see past it. (Straight right, -90 deg, is the spot's sign post.)
+    ang = np.degrees(sector_angles(sim.cfg.n_rays))
+    for a in (-115, -125):
+        assert rays[np.argmin(np.abs(ang - a))] > 3.0
+    assert 'curb' in [r[5] for r in ep.obs_set.rects]
+    # yet the footprint does collide with the curb if pushed 1 m to the right
+    x, y, yaw = ep.goal
+    assert sim.collides(x + math.sin(yaw) * 1.0, y - math.cos(yaw) * 1.0, yaw)
+
+
+def test_scan_to_sectors_matches_sim_lidar():
+    """A Gazebo-like scan (360 beams over -3.14159..3.14159) reduced by scan_to_sectors() - what the ROS
+    node will do with the real /scan - equals the sim's own lidar observation."""
+    sim = det_sim(2)
+    ep = sim.make_episode(spot_id='P04', sign_class='head_in')
+    sim.reset(ep, CarState(-2.0, 0.0, 0.1, 0, 0))
+    st = sim.state
+    ox, oy = st.x + sim.lidar_offset * math.cos(st.yaw), st.y + sim.lidar_offset * math.sin(st.yaw)
+    inc = (3.14159 * 2) / 359
+    beams = -3.14159 + np.arange(360) * inc
+    scan = cast_rays(ox, oy, beams + st.yaw, ep.segments, 25.0)
+    sectors = scan_to_sectors(scan, -3.14159, inc, sim.cfg.n_rays, sim.cfg.ray_max)
+    assert np.allclose(sectors, sim.lidar(noise=False), atol=1e-6)
+
+
+def test_lidar_sees_thin_sign_pole():
+    sim = det_sim()
+    ep = sim.make_episode(spot_id='P04', sign_class='head_in')
+    s = ep.spot
+    # car in the aisle, the P04 pole straight ahead of the lidar at ~4 m
+    lx, ly = s.sign_x, s.sign_y - 4.0
+    sim.reset(ep, CarState(lx - sim.lidar_offset * 0.0, ly - sim.lidar_offset, math.pi / 2, 0, 0))
+    rays = sim.lidar(noise=False)
+    ahead = np.argmin(np.abs(sector_angles(sim.cfg.n_rays)))   # sectors at -5 / +5 deg
+    assert min(rays[ahead], rays[ahead - 1]) == pytest.approx(4.0 - 0.06, abs=0.05)
+
+
+# -- env ----------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('level', range(MAX_LEVEL + 1))
+def test_reset_all_levels(level):
+    env = ParkingEnv(level=level, seed=level)
+    for i in range(40):
+        geom, cls = CASES[i % 4]
+        obs, _ = env.reset(options={'geometry': geom, 'sign_class': cls, 'level': level})
+        assert env.observation_space.contains(obs)
+        assert not env.sim.collides(env.sim.state.x, env.sim.state.y, env.sim.state.yaw)
+        assert obs['observation'][2:].min() >= 0 and obs['observation'][2:].max() <= 1
+
+
+def test_desired_goal_encodes_sign():
+    env = ParkingEnv(cfg=SimConfig(randomize=False), seed=0)
+    head = env.reset(options={'spot_id': 'P04', 'sign_class': 'head_in'})[0]['desired_goal']
+    back = env.reset(options={'spot_id': 'P04', 'sign_class': 'back_in'})[0]['desired_goal']
+    assert head[2] == pytest.approx(1.0) and back[2] == pytest.approx(-1.0)   # cos(yaw): 0 vs pi
+    off = env.car.center_offset / env.cfg.pos_scale
+    assert head[0] == pytest.approx(-off) and back[0] == pytest.approx(off)
+
+
+def _straight_in(env, sign_class, spot_id='P04', dist=3.0):
+    """Start `dist` m outside the goal on the spot axis and drive straight in (scripted)."""
+    obs, _ = env.reset(options={'spot_id': spot_id, 'sign_class': sign_class, 'level': 0})
+    gx, gy, gyaw = env.sim.ep.goal
+    d = 1.0 if sign_class == 'head_in' else -1.0           # forwards in / reverse in
+    sx, sy = gx - d * dist * math.cos(gyaw), gy - d * dist * math.sin(gyaw)
+    env.reset(options={'spot_id': spot_id, 'sign_class': sign_class, 'start': (sx, sy, gyaw)})
+    for _ in range(env.cfg.max_steps):
+        st = env.sim.state
+        rem = (gx - st.x) * math.cos(gyaw) + (gy - st.y) * math.sin(gyaw)   # signed distance to go
+        v_des = float(np.clip(0.8 * rem, -0.5, 0.5))
+        a = float(np.clip((v_des - st.v) / (env.cfg.accel_max * env.cfg.dt), -1, 1))
+        obs, r, term, trunc, info = env.step([a, 0.0])
+        if term or trunc:
+            return info
+    return info
+
+
+@pytest.mark.parametrize('cls', ['head_in', 'back_in'])
+def test_scripted_straight_in_succeeds(cls):
+    env = ParkingEnv(cfg=SimConfig(randomize=False), seed=0)
+    info = _straight_in(env, cls)
+    assert info['is_success'], info['episode_stats']
+    assert info['episode_stats']['collisions'] == 0
+
+
+def test_wrong_way_is_not_success():
+    """Driving head-in into a back-in spot ends with the heading 180 deg off -> no success."""
+    env = ParkingEnv(cfg=SimConfig(randomize=False), seed=0)
+    env.reset(options={'spot_id': 'P04', 'sign_class': 'back_in', 'level': 0})
+    g = env.sim.ep.goal
+    env.reset(options={'spot_id': 'P04', 'sign_class': 'back_in', 'start': (g[0], g[1], wrap(g[2] + math.pi))})
+    for _ in range(20):
+        _, _, term, _, info = env.step([0.0, 0.0])
+        assert not info['is_success']
+
+
+def test_collision_bumps_back_and_penalizes():
+    env = ParkingEnv(cfg=SimConfig(randomize=False), seed=0)
+    env.reset(options={'spot_id': 'P04', 'sign_class': 'head_in', 'level': 0})
+    g = env.sim.ep.goal
+    env.reset(options={'spot_id': 'P04', 'sign_class': 'head_in', 'start': tuple(g)})
+    hit = None
+    for _ in range(100):  # drive forward into the wall / sign post at the end of the spot
+        _, r, _, _, info = env.step([1.0, 0.0])
+        if info['collision']:
+            hit = r
+            break
+    assert hit is not None and hit < -env.collision_penalty + 0.01
+    assert env.sim.state.v == 0.0
+    assert not env.sim.collides(env.sim.state.x, env.sim.state.y, env.sim.state.yaw)
+
+
+def test_compute_reward_vectorized_matches_step():
+    env = ParkingEnv(seed=4)
+    ach, des, infos, rewards = [], [], [], []
+    env.reset(options={'level': 1})
+    rng = np.random.default_rng(0)
+    for _ in range(300):
+        obs, r, term, trunc, info = env.step(rng.uniform(-1, 1, 2))
+        ach.append(obs['achieved_goal'])
+        des.append(obs['desired_goal'])
+        infos.append(info)
+        rewards.append(r)
+        if term or trunc:
+            env.reset(options={'level': 1})
+    batch = env.compute_reward(np.array(ach), np.array(des), np.array(infos))
+    assert batch.shape == (300,)
+    assert np.allclose(batch, rewards, atol=1e-5)
+    # HER relabelling: achieved == desired is a success (if slow) and gets the best reward
+    same = env.compute_reward(np.array(ach), np.array(ach), np.array([{'speed': 0.0}] * 300))
+    assert np.allclose(same, env.success_reward)
+
+
+def test_seeding_is_deterministic():
+    a = ParkingEnv(seed=7).reset(seed=7)[0]
+    b = ParkingEnv(seed=7).reset(seed=7)[0]
+    for k in a:
+        assert np.array_equal(a[k], b[k])
+
+
+def test_gymnasium_and_sb3_env_checkers():
+    from gymnasium.utils.env_checker import check_env as gym_check
+    from stable_baselines3.common.env_checker import check_env as sb3_check
+    gym_check(ParkingEnv(seed=0), skip_render_check=True)
+    sb3_check(ParkingEnv(seed=0), warn=True)

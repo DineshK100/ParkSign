@@ -13,7 +13,7 @@ CSC 591 final project.
 | `signpark_gazebo` | Parking-lot generator (random occupancy and signs per seed), Gazebo world, bridge, RViz |
 | `signpark_perception` | Sign reader (Ollama VLM / Claude / OCR), lot map, sign-accuracy evaluation (E1) |
 | `signpark_navigation` | Hybrid-A* planner (Nav2 Smac) + path tracker, `park` action server, scan route, batch trials + report (E2/E3) |
-| `signpark_learning` | RL policy (SAC+HER), not written yet |
+| `signpark_learning` | RL policy (SAC+HER): 2D training environment, training, evaluation; ROS node not written yet |
 | `signpark_interaction` | Voice/LLM spot selection, not written yet |
 
 ---
@@ -26,19 +26,19 @@ Tested on Ubuntu 24.04, ROS 2 Jazzy, Gazebo Harmonic.
 
 ```bash
 sudo apt install ros-jazzy-desktop ros-jazzy-ros-gz ros-jazzy-nav2-bringup \
-                 ros-jazzy-nav2-smac-planner python3-venv python3-colcon-common-extensions
+                 ros-jazzy-nav2-smac-planner python3.12-venv python3-colcon-common-extensions
 sudo apt install tesseract-ocr   # only needed for the OCR baseline
 ```
 
 ### Python venv
 
 ```bash
-cd ~/Documents/gitprojects/coursework/ParkSign
+cd ParkSign                                  # the repo root, wherever you cloned it
 deactivate 2>/dev/null                       # leave any other venv (e.g. pytorch) first
 python3 -m venv --system-site-packages .venv
 source .venv/bin/activate
+pip install torch --index-url https://download.pytorch.org/whl/cpu   # FIRST: else stable-baselines3 pulls the multi-GB CUDA build
 pip install -r requirements.txt
-pip install torch --index-url https://download.pytorch.org/whl/cpu
 ```
 
 ### Local vision model (Ollama)
@@ -63,14 +63,10 @@ work without a rebuild.
 
 ## 2. Every new terminal
 
-Run these in **every** terminal before any other command:
+Run this in **every** terminal before any other command (from the repo root):
 
 ```bash
-cd ~/Documents/gitprojects/coursework/ParkSign
-deactivate 2>/dev/null
-source .venv/bin/activate
-source /opt/ros/jazzy/setup.bash
-source install/setup.bash
+source setup.sh     # venv + ROS 2 Jazzy + this workspace
 ```
 
 ---
@@ -211,7 +207,46 @@ before every trial, so trials never overlap. Refusing a "no parking" spot is log
 
 ---
 
-## 7. Useful commands
+## 7. RL parking policy (method B)
+
+The policy is trained in a fast 2D environment (`signpark_learning`, ~1000 env steps/s) built from
+the same car (`car.yaml`), lot geometry (`world_gen.obstacles()`), collision check and goal poses
+(`maneuver.park_goal()`) as the Gazebo world, then deployed in Gazebo (ROS node: not written yet).
+
+- **Observation** (target spot's frame): speed, steering angle, 36 lidar sectors, car pose and goal
+  pose (x, y, cos, sin). The sign only changes the goal pose, so one policy covers all four maneuvers.
+- **Lidar**: the sim casts Gazebo's exact 360-beam pattern and reduces it with the same
+  `scan_to_sectors()` the ROS node will use. The 0.15 m curb is invisible to the lidar (it is mounted
+  at 1.35 m) but counts for collisions. `check_lidar` compares with the real `/scan`.
+- **Action**: acceleration and steering angle. **Reward**: highway-env style
+  -(weighted distance to the goal)^0.5, collision penalty (the car is stopped and put back),
+  small gear-change penalty, bonus for parking within 0.20 m / 4° and stopped.
+- **Algorithm**: SAC + HER (Stable-Baselines3) with a curriculum: start next to the goal (levels 0-2),
+  then in the aisle near the spot (level 3, where the planner will hand over).
+- **Randomization**: neighbor occupancy and car positions, steering gain and rate, acceleration,
+  action delay, lidar noise/dropout, odometry noise.
+
+```bash
+python -m pytest src/signpark_learning/test -q               # environment checks (22 tests)
+
+ros2 run signpark_learning train --name her_v1 --steps 2000000   # SAC+HER, auto curriculum
+ros2 run signpark_learning train --name sac_check --algo sac --steps 200000 --max-level 0   # sanity check
+tensorboard --logdir src/signpark_learning/policies/tb
+
+ros2 run signpark_learning evaluate src/signpark_learning/policies/her_v1/best.zip --plot results/rl_eval.png
+ros2 run signpark_learning evaluate --random --episodes 3 --plot /tmp/random.png       # env check
+
+# 2D lidar vs. Gazebo /scan (start sim.launch.py seed:=1 first)
+ros2 run signpark_learning check_lidar --seed 1
+```
+
+Runs are saved to `src/signpark_learning/policies/<name>/` (`best.zip`, `final.zip`, checkpoints,
+`args.json`, `best.json`). Training speed on the 5-core VM: ~100 env steps/s (gradient updates
+dominate), i.e. ~3 h per million steps.
+
+---
+
+## 8. Useful commands
 
 ```bash
 # Generate a scenario without launching (writes ~/.ros/signpark/scenario_<seed>/)
@@ -240,7 +275,8 @@ ollama stop qwen2.5vl:3b      # free GPU memory used by the VLM
 | E3 sign-aware vs. sign-blind | sign-aware 100% correct behaviour, sign-blind 54% (wrong way in back-in spots, parks in "no parking" spots) |
 | E1 on **real** sign photos | waiting for photos in `src/signpark_gazebo/signs/<class>/` (only synthetic placeholders so far) |
 | OCR baseline | code done; needs `sudo apt install tesseract-ocr` |
-| RL policy, voice + LLM spot selection | not started |
+| RL policy | 2D environment, training and evaluation done and tested; not trained yet; ROS node not written |
+| Voice + LLM spot selection | not started |
 
 Results: `results/park_trials.csv` (trials after the fixes below),
 `results/park_trials_2026-11-16_to_18_before_fixes.csv` (earlier tuning runs),
