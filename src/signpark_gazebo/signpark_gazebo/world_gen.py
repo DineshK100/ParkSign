@@ -198,6 +198,24 @@ def write_map(lot: Lot, out_dir: str, resolution=0.1):
                 f'origin: [{x0}, {y0}, 0.0]\nnegate: 0\noccupied_thresh: 0.65\nfree_thresh: 0.25\n')
 
 
+def _copy_sign_images(lot: Lot, out_dir: str):
+    """Copy every sign image into <out_dir>/signs/ under a unique file name.
+
+    Gazebo's renderer caches textures by *file name*: with head_in/synthetic_0.png and
+    back_in/synthetic_0.png in one world, every board showed whichever was loaded first,
+    so signs displayed the wrong class. Unique names (<class>__<file>) avoid that, and the
+    scenario folder becomes self-contained."""
+    sdir = os.path.join(out_dir, 'signs')
+    os.makedirs(sdir, exist_ok=True)
+    for s in lot.spots:
+        if not s.sign_image:
+            continue
+        dst = os.path.join(sdir, f'{s.sign_class}__{os.path.basename(s.sign_image)}')
+        if not os.path.exists(dst):
+            shutil.copyfile(s.sign_image, dst)
+        s.sign_image = dst
+
+
 def generate(seed: int, out_dir: str | None = None, layout: str | None = None,
              signs_dir: str | None = None, force: dict | None = None) -> str:
     out_dir = out_dir or default_scenario_dir(seed)
@@ -205,6 +223,7 @@ def generate(seed: int, out_dir: str | None = None, layout: str | None = None,
         shutil.rmtree(out_dir)
     os.makedirs(out_dir)
     lot = make_scenario(load_layout(layout), seed, signs_dir, force)
+    _copy_sign_images(lot, out_dir)
     car = load_car()
     with open(os.path.join(out_dir, 'world.sdf'), 'w') as f:
         f.write(world_sdf(lot, car_sdf(car)))

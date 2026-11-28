@@ -1,0 +1,11 @@
+# Python packages for the project venv (.venv, created with --system-site-packages so ROS 2 is visible).
+# ROS 2 Jazzy needs numpy 1.x.
+numpy<2
+pyyaml
+pillow
+anthropic
+pytesseract
+gymnasium
+stable-baselines3
+tensorboard
+# torch: install the CPU build separately (see README)

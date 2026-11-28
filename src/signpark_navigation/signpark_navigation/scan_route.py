@@ -1,6 +1,6 @@
 """Drive once down the aisle so the side cameras can read every sign, then stop.
 
-    ros2 run signpark_navigation scan_route --ros-args -p lane_y:=-0.5 -p end_x:=44.0
+    ros2 run signpark_navigation scan_route --ros-args -p lane_y:=-0.5 -p end_x:=42.0
 """
 import math
 import time
@@ -24,7 +24,7 @@ class ScanRoute(Node):
     def __init__(self):
         super().__init__('scan_route')
         self.lane_y = self.declare_parameter('lane_y', -0.5).value
-        self.end_x = self.declare_parameter('end_x', 44.0).value
+        self.end_x = self.declare_parameter('end_x', 42.0).value
         self.speed = self.declare_parameter('speed', 1.5).value
         self.car = load_car()
         self.odom = None

@@ -9,6 +9,7 @@ Params: backend (ollama|claude|ocr|ground_truth), model (default per backend), m
         max_distance, min_facing, max_attempts, save_crops_dir
 """
 import os
+import queue
 import threading
 import time
 
@@ -54,6 +55,10 @@ class SignReader(Node):
         self.attempts = {}
         self.busy = set()
         self.lock = threading.Lock()
+        # One worker: the VLM handles one image at a time anyway, and parallel requests only queue
+        # inside Ollama, which inflated the measured latency (2 s -> 14 s over one scan).
+        self.jobs = queue.Queue()
+        threading.Thread(target=self.worker, daemon=True).start()
 
         self.pub = self.create_publisher(SignReading, '/signpark/sign_readings', 50)
         self.create_subscription(Odometry, '/odom', self.on_odom, 10)
@@ -75,8 +80,9 @@ class SignReader(Node):
         img = np.frombuffer(bytes(m.data), np.uint8).reshape(m.height, m.width, 3)
         for spot in self.lot.spots:
             sid = spot.id
-            if sid in self.done or sid in self.busy:
-                continue
+            with self.lock:
+                if sid in self.done or sid in self.busy:
+                    continue
             v = sign_view(spot, self.pose, self.cams[cam_name], self.board, m.width, m.height,
                           self.K.get(cam_name))
             ok = (v is not None and v['distance'] <= self.max_dist and v['facing'] >= self.min_facing
@@ -95,9 +101,20 @@ class SignReader(Node):
         _, img = self.best.pop(key)
         for k in [k for k in self.best if k[0] == sid]:
             self.best.pop(k)
-        self.busy.add(sid)
-        self.attempts[sid] = self.attempts.get(sid, 0) + 1
-        threading.Thread(target=self.classify, args=(spot, img), daemon=True).start()
+        with self.lock:
+            self.busy.add(sid)
+            self.attempts[sid] = self.attempts.get(sid, 0) + 1
+        self.jobs.put((spot, img))
+
+    def worker(self):
+        while True:
+            spot, img = self.jobs.get()
+            try:
+                self.classify(spot, img)
+            except Exception as e:  # never let one bad image kill the reader
+                self.get_logger().error(f'classifying {spot.id} failed: {e}')
+                with self.lock:
+                    self.busy.discard(spot.id)
 
     def classify(self, spot, img):
         sid = spot.id
@@ -107,9 +124,10 @@ class SignReader(Node):
             r = self.clf.classify(img, spot.sign_class)
         else:
             r = self.clf.classify(img)
-        if r.sign_class != 'unknown' or n >= self.max_attempts:
-            self.done.add(sid)
-        self.busy.discard(sid)
+        with self.lock:
+            if r.sign_class != 'unknown' or n >= self.max_attempts:
+                self.done.add(sid)
+            self.busy.discard(sid)
         msg = SignReading()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = 'map'

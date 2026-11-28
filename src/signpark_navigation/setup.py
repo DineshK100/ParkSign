@@ -31,5 +31,7 @@ setup(
         'park_server = signpark_navigation.park_server:main',
         'scan_route = signpark_navigation.scan_route:main',
         'park = signpark_navigation.park_cli:main',
+        'run_trials = signpark_navigation.run_trials:main',
+        'trial_report = signpark_navigation.trial_report:main',
     ]},
 )

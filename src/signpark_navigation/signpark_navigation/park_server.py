@@ -57,8 +57,11 @@ class ParkServer(Node):
         self.rl_timeout = p('rl_timeout', 60.0).value
         self.approach = p('straight_approach', 2.5).value   # m, 0 disables the staging pose
         self.max_replans = p('max_replans', 4).value         # replan at each cusp
-        self.reverse_gain = p('reverse_steer_gain', 1.35).value
-        self.max_corrections = p('max_corrections', 2).value
+        self.reverse_gain = p('reverse_steer_gain', 1.0).value  # >1 compensates weak reverse steering
+        self.max_corrections = p('max_corrections', 2).value  # replans when the *position* is off
+        p('align_step', 0.3)            # m per heading-fix move
+        p('align_heading_deg', 1.5)     # heading fix stops below this error
+        p('align_max_moves', 8)
         self.csv_path = os.path.expanduser(p('results_csv', 'results/park_trials.csv').value)
         self.car = load_car()
         self.obs = ObstacleSet(obstacles(self.lot))
@@ -108,7 +111,7 @@ class ParkServer(Node):
         return self.get_clock().now().nanoseconds * 1e-9
 
     def drive(self, v, steer):
-        if v < 0:  # measured: in Gazebo the car reaches only ~70% of the commanded steer when reversing
+        if v < 0 and self.reverse_gain != 1.0:
             steer = max(-self.car.max_steer, min(self.car.max_steer, steer * self.reverse_gain))
         lin, ang = to_twist(v, steer, self.car.wheelbase)
         t = Twist()
@@ -193,6 +196,9 @@ class ParkServer(Node):
         if cls == 'unknown':
             return fail('sign of this spot has not been read yet')
         if cls == 'no_parking':
+            # logged as a trial: refusing is the sign-compliant outcome (E3 counts it)
+            res.sign_class_used = cls
+            self.log_csv(req, spot, res, spot.sign_class == 'no_parking', refused=True)
             return fail('spot is marked NO PARKING')
         if spot.occupied:
             return fail('spot is occupied')
@@ -284,10 +290,13 @@ class ParkServer(Node):
             if not last:
                 continue
             x, y, yaw, _ = self.odom
-            if (math.hypot(x - goal.x, y - goal.y) <= self.pos_tol and
-                    heading_error_deg(yaw, goal.yaw) <= self.yaw_tol) or corrections >= self.max_corrections:
+            # Heading alone is fixed in the spot by align(); replan only when the position is off
+            # (lateral error, which the in-spot moves cannot remove) or the heading is far off.
+            lateral = abs(-(goal.x - x) * math.sin(goal.yaw) + (goal.y - y) * math.cos(goal.yaw))
+            if (lateral <= 0.6 * self.pos_tol and heading_error_deg(yaw, goal.yaw) <= 20.0) \
+                    or corrections >= self.max_corrections:
                 break
-            # Outside tolerance: like a driver, pull out a little and try again (planned from here).
+            # Too far off: like a driver, pull out a little and try again (planned from here).
             corrections += 1
             straight, target = None, goal
             self.get_logger().info(f'correction {corrections}: replanning from the current pose')
@@ -319,22 +328,78 @@ class ParkServer(Node):
         self.stop(self.cfg.stop_time)
         return True, ''
 
+    def _along(self, goal):
+        x, y, _, _ = self.odom
+        return (goal.x - x) * math.cos(goal.yaw) + (goal.y - y) * math.sin(goal.yaw)
+
+    def _move_is_free(self, direction, steer, dist):
+        """Kinematic look-ahead: does a move of `dist` m with this steer stay collision free?"""
+        x, y, yaw, _ = self.odom
+        L, ds = self.car.wheelbase, 0.05
+        for _ in range(int(dist / ds) + 1):
+            x += direction * ds * math.cos(yaw)
+            y += direction * ds * math.sin(yaw)
+            yaw += direction * ds * math.tan(steer) / L
+            if self.obs.collides(car_polygon(self.car, x, y, yaw, padding=0.05)):
+                return False
+        return True
+
     def align(self, gh, goal, account):
-        """Final alignment: fix the remaining error along the goal heading with a slow straight move."""
+        """Final alignment, as a driver would do it in the spot:
+        1. heading: short forward/reverse moves with the wheels turned toward the goal heading
+           (heading changes by ds * tan(steer) / wheelbase, the position hardly moves);
+        2. position: a slow straight move along the goal heading.
+        Closed loop on odometry; every move is collision-checked against the lot first."""
         fb = Park.Feedback()
         fb.phase = 'aligning'
         gh.publish_feedback(fb)
-        t_end = time.time() + 8.0
-        while time.time() < t_end:
-            x, y, yaw, _ = self.odom
-            along = (goal.x - x) * math.cos(goal.yaw) + (goal.y - y) * math.sin(goal.yaw)
-            lateral = -(goal.x - x) * math.sin(goal.yaw) + (goal.y - y) * math.cos(goal.yaw)
-            if abs(along) < 0.05:
+        step = self.get_parameter('align_step').value
+        yaw_done = self.get_parameter('align_heading_deg').value
+        max_steer = self.car.max_steer
+        for _ in range(self.get_parameter('align_max_moves').value):
+            err = wrap(goal.yaw - self.odom[2])
+            if abs(math.degrees(err)) <= yaw_done or gh.is_cancel_requested:
                 break
-            steer = max(-0.3, min(0.3, 1.5 * wrap(goal.yaw - yaw) * (1 if along > 0 else -1) + 0.5 * lateral * (1 if along > 0 else -1)))
-            self.drive(math.copysign(max(0.15, min(0.4, abs(along))), along), steer)
+            along = self._along(goal)
+            first = 1 if along >= 0 else -1          # move toward the goal first, so we stay centered
+            moved = False
+            for d in (first, -first):
+                steer = d * max(-max_steer, min(max_steer, 4.0 * err))
+                if not self._move_is_free(d, steer, step):
+                    continue
+                x0, y0 = self.odom[:2]
+                t_end = time.time() + 6.0
+                while time.time() < t_end and not gh.is_cancel_requested:
+                    x, y, yaw, _ = self.odom
+                    err = wrap(goal.yaw - yaw)
+                    if math.hypot(x - x0, y - y0) >= step or abs(math.degrees(err)) <= yaw_done * 0.5:
+                        break
+                    steer = d * max(-max_steer, min(max_steer, 4.0 * err))
+                    self.drive(d * 0.35, steer)
+                    account()
+                    time.sleep(0.05)
+                self.stop(0.4)
+                moved = True
+                break
+            if not moved:
+                self.get_logger().info('align: no collision-free move left for the heading fix')
+                break
+        # straight move along the goal heading to fix the remaining along-spot error
+        t_end = time.time() + 8.0
+        while time.time() < t_end and not gh.is_cancel_requested:
+            x, y, yaw, _ = self.odom
+            along = self._along(goal)
+            if abs(along) < 0.04:
+                break
+            d = 1 if along > 0 else -1
+            steer = d * max(-0.3, min(0.3, 2.0 * wrap(goal.yaw - yaw)))
+            self.drive(d * max(0.15, min(0.4, abs(along))), steer)
             account()
             time.sleep(0.05)
+        self.stop(0.3)
+        x, y, yaw, _ = self.odom
+        self.get_logger().info(f'aligned: pos err {math.hypot(x - goal.x, y - goal.y):.2f} m, '
+                               f'yaw err {heading_error_deg(yaw, goal.yaw):.1f} deg')
         return True
 
     def run_rl(self, gh, spot, goal, account):
@@ -370,7 +435,8 @@ class ParkServer(Node):
         self.rl_pub.publish(String(data=json.dumps({'active': False})))
         return ok, msg
 
-    def log_csv(self, req, spot, res, compliant):
+    def log_csv(self, req, spot, res, compliant, refused=False):
+        msg = 'refused: no parking' if refused else res.message
         os.makedirs(os.path.dirname(os.path.abspath(self.csv_path)), exist_ok=True)
         new = not os.path.exists(self.csv_path)
         with open(self.csv_path, 'a', newline='') as f:
@@ -381,7 +447,7 @@ class ParkServer(Node):
                             'direction_changes', 'path_length_m', 'duration_s', 'collision', 'sign_compliant'])
             w.writerow([time.strftime('%Y-%m-%d %H:%M:%S'), self.get_parameter('seed').value, spot.id,
                         spot.geometry, spot.sign_class, res.sign_class_used, req.method, req.ignore_sign,
-                        res.success, res.message, f'{res.position_error:.3f}', f'{res.heading_error:.2f}',
+                        res.success, msg, f'{res.position_error:.3f}', f'{res.heading_error:.2f}',
                         res.direction_changes, f'{res.path_length:.2f}', f'{res.duration:.1f}',
                         res.collision, compliant])
 

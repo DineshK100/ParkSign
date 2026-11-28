@@ -197,14 +197,18 @@ def car_sdf(c: CarParams, color=(0.85, 0.15, 0.1)) -> str:
     {_revolute('rear_right_wheel_joint', 'base_link', 'rear_right_wheel')}
 
     <plugin filename="gz-sim-ackermann-steering-system" name="gz::sim::systems::AckermannSteering">
-      <left_joint>front_left_wheel_joint</left_joint>
+      <!-- rear-wheel drive; the front wheels roll freely. Driving all four at one speed made the
+           front wheels scrub in tight turns (they need ~20% more speed than the rear), so the car
+           reached only ~60% of the commanded curvature at full lock going forwards. -->
       <left_joint>rear_left_wheel_joint</left_joint>
-      <right_joint>front_right_wheel_joint</right_joint>
       <right_joint>rear_right_wheel_joint</right_joint>
       <left_steering_joint>front_left_steer_joint</left_steering_joint>
       <right_steering_joint>front_right_steer_joint</right_steering_joint>
       <kingpin_width>{T}</kingpin_width>
       <steering_limit>{rad}</steering_limit>
+      <!-- P gain of the steering joints. The default (1) leaves the wheels at about half the
+           commanded angle at full lock when driving forwards (tyre forces push them straight). -->
+      <steer_p_gain>12.0</steer_p_gain>
       <wheel_base>{L}</wheel_base>
       <wheel_separation>{T}</wheel_separation>
       <wheel_radius>{c.wheel_radius}</wheel_radius>

@@ -24,8 +24,8 @@ def _setup(context):
     with open(os.path.join(share, 'config', 'nav2_params.yaml')) as f:
         params = f.read()
     params = params.replace('__FOOTPRINT__', car.footprint_str(padding=0.1))
-    # +0.5 m: the simulated car understeers ~10% (measured), plan within what it can really do
-    params = params.replace('__MIN_RADIUS__', f'{car.min_turning_radius + 0.5:.2f}')
+    # +0.2 m margin so the tracker has some steering left for feedback at full lock
+    params = params.replace('__MIN_RADIUS__', f'{car.min_turning_radius + 0.2:.2f}')
     tmp = tempfile.NamedTemporaryFile('w', suffix='_nav2.yaml', delete=False)
     tmp.write(params)
     tmp.close()
