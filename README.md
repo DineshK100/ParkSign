@@ -248,6 +248,10 @@ Runs are saved to `src/signpark_learning/policies/<name>/` (`best.zip`, `final.z
 `args.json`, `best.json`). Training speed on the 5-core VM: ~70-100 env steps/s (gradient updates
 dominate), i.e. 3-4 h per million steps.
 
+**On a GPU (Google Colab)**: `colab/train_colab.ipynb` clones the repo, installs the pip packages
+(no ROS needed), trains with checkpoints, replay buffer and curriculum state on Google Drive, and
+continues after a disconnect (`--resume auto`). About 3-5x faster than the VM.
+
 **In Gazebo** (sim + navigation + `lot_map` running as in section 3):
 
 ```bash
