@@ -99,7 +99,7 @@ def main():
     ap.add_argument('--include-no-parking', action='store_true',
                     help='with --all-free also free "no parking" spots (E3: the sign-aware car must refuse them)')
     ap.add_argument('--repeats', type=int, default=1)
-    ap.add_argument('--method', default='planner', choices=['planner', 'rl'])
+    ap.add_argument('--method', default='planner', choices=['planner', 'rl', 'rl_handoff'])
     ap.add_argument('--ignore-sign', default='no', choices=['no', 'yes', 'both'],
                     help='"both" runs every trial sign-aware and sign-blind (E3)')
     ap.add_argument('--spawn', type=float, nargs=3, default=[-6.0, -1.5, 0.0], metavar=('X', 'Y', 'YAW'))

@@ -39,6 +39,8 @@ def parse_args(argv=None):
     ap.add_argument('--promote-at', type=float, default=0.8, help='success rate to move up a level')
     ap.add_argument('--window', type=int, default=300, help='episodes in the promotion success-rate window')
     ap.add_argument('--geometries', default='perpendicular,parallel,angled')
+    ap.add_argument('--reward', choices=['rs', 'highway'], default='rs',
+                    help="rs: Reeds-Shepp distance (default); highway: highway-env's Euclidean pose distance")
     ap.add_argument('--no-randomize', action='store_true', help='disable domain randomization')
     ap.add_argument('--eval-every', type=int, default=50_000)
     ap.add_argument('--eval-episodes', type=int, default=10, help='per case (4 cases)')
@@ -48,7 +50,7 @@ def parse_args(argv=None):
     ap.add_argument('--resume', default='', help='path to a .zip to continue training from')
     # SAC / HER hyper-parameters
     ap.add_argument('--lr', type=float, default=1e-3)
-    ap.add_argument('--gamma', type=float, default=0.98)
+    ap.add_argument('--gamma', type=float, default=0.99)
     ap.add_argument('--tau', type=float, default=0.05)
     ap.add_argument('--batch', type=int, default=512)
     ap.add_argument('--buffer', type=int, default=300_000)
@@ -66,7 +68,8 @@ def make_env_fn(args, rank):
         from signpark_learning.sim import SimConfig
         cfg = SimConfig(randomize=not args.no_randomize)
         geoms = {g: 1.0 for g in args.geometries.split(',')}
-        env = ParkingEnv(cfg, level=args.level, geometry_weights=geoms, seed=args.seed + 1000 * rank)
+        env = ParkingEnv(cfg, level=args.level, geometry_weights=geoms, reward_mode=args.reward,
+                         seed=args.seed + 1000 * rank)
         return Monitor(env, info_keywords=('is_success',))
     return _f
 
@@ -96,7 +99,13 @@ def main(argv=None):
         kw.update(replay_buffer_class=HerReplayBuffer,
                   replay_buffer_kwargs=dict(n_sampled_goal=args.n_sampled_goal, goal_selection_strategy='future'))
     if args.resume:
+        # Resume only with the reward the model was trained on: swapping the reward under a trained critic
+        # broke her_v5 (all its value estimates were for the old reward at once; the policy froze).
         model = SAC.load(args.resume, env=env, device='cpu', tensorboard_log=kw['tensorboard_log'])
+        # The replay buffer is not saved with the model: refill it before updating again, otherwise
+        # thousands of updates run on a few hundred fresh samples.
+        model.learning_starts = model.num_timesteps + args.learning_starts
+        model.gamma = args.gamma   # the saved model keeps its own; the reward may have changed since
     else:
         model = SAC('MultiInputPolicy', env, **kw)
 
@@ -116,6 +125,11 @@ def main(argv=None):
             self.next_ckpt = args.checkpoint_every
             self.t0 = time.time()
 
+        def _on_training_start(self):
+            # on --resume num_timesteps starts at the checkpoint's count, not 0
+            self.next_eval = self.num_timesteps + args.eval_every
+            self.next_ckpt = self.num_timesteps + args.checkpoint_every
+
         def _on_step(self):
             for info in self.locals['infos']:
                 st = info.get('episode_stats')
@@ -126,7 +140,10 @@ def main(argv=None):
                 self.logger.record_mean('park/success', float(st['success']))
                 self.logger.record_mean('park/collisions', float(st['collisions']))
                 self.logger.record_mean('park/gear_changes', float(st['gear_changes']))
+                # a policy that has learned to freeze shows up here first (her_v5)
+                self.logger.record_mean('park/path_length', float(st['path_length']))
                 self.logger.record_mean(f'park_{st["geometry"]}/success', float(st['success']))
+                self.logger.record_mean(f'park_level{st["level"]}/success', float(st['success']))
             self.logger.record('curriculum/level', self.level)
             if (not args.no_curriculum and self.level < args.max_level and len(self.recent) == self.recent.maxlen
                     and np.mean(self.recent) >= args.promote_at):

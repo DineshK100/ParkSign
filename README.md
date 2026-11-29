@@ -211,23 +211,27 @@ before every trial, so trials never overlap. Refusing a "no parking" spot is log
 
 The policy is trained in a fast 2D environment (`signpark_learning`, ~1000 env steps/s) built from
 the same car (`car.yaml`), lot geometry (`world_gen.obstacles()`), collision check and goal poses
-(`maneuver.park_goal()`) as the Gazebo world, then deployed in Gazebo (ROS node: not written yet).
+(`maneuver.park_goal()`) as the Gazebo world, then deployed in Gazebo by `rl_node`.
 
 - **Observation** (target spot's frame): speed, steering angle, 36 lidar sectors, car pose and goal
   pose (x, y, cos, sin). The sign only changes the goal pose, so one policy covers all four maneuvers.
 - **Lidar**: the sim casts Gazebo's exact 360-beam pattern and reduces it with the same
   `scan_to_sectors()` the ROS node will use. The 0.15 m curb is invisible to the lidar (it is mounted
   at 1.35 m) but counts for collisions. `check_lidar` compares with the real `/scan`.
-- **Action**: acceleration and steering angle. **Reward**: highway-env style
-  -(weighted distance to the goal)^0.5, collision penalty (the car is stopped and put back),
-  small gear-change penalty, bonus for parking within 0.20 m / 4° and stopped.
+- **Action**: acceleration and steering angle. **Reward** (`--reward rs`, default): -0.1 × the
+  Reeds-Shepp distance to the goal's tolerance box (shortest forward/reverse path at the car's
+  turning radius, `reeds_shepp.py`), collision penalty (the car is stopped and put back), small
+  gear-change penalty, bonus for parking within 0.20 m / 4° and stopped. `--reward highway` is
+  highway-env's -(weighted Euclidean pose distance)^0.5, used for her_v1-v3: since a car cannot move
+  sideways, it made stopping next to the goal the optimal policy for back-in, parallel and near
+  misses (see the env.py docstring).
 - **Algorithm**: SAC + HER (Stable-Baselines3) with a curriculum: start next to the goal (levels 0-2),
   then in the aisle near the spot (level 3, where the planner will hand over).
 - **Randomization**: neighbor occupancy and car positions, steering gain and rate, acceleration,
   action delay, lidar noise/dropout, odometry noise.
 
 ```bash
-python -m pytest src/signpark_learning/test -q               # environment checks (22 tests)
+python -m pytest src/signpark_learning/test -q               # environment checks (28 tests)
 
 ros2 run signpark_learning train --name her_v1 --steps 2000000   # SAC+HER, auto curriculum
 ros2 run signpark_learning train --name sac_check --algo sac --steps 200000 --max-level 0   # sanity check
@@ -241,8 +245,22 @@ ros2 run signpark_learning check_lidar --seed 1
 ```
 
 Runs are saved to `src/signpark_learning/policies/<name>/` (`best.zip`, `final.zip`, checkpoints,
-`args.json`, `best.json`). Training speed on the 5-core VM: ~100 env steps/s (gradient updates
-dominate), i.e. ~3 h per million steps.
+`args.json`, `best.json`). Training speed on the 5-core VM: ~70-100 env steps/s (gradient updates
+dominate), i.e. 3-4 h per million steps.
+
+**In Gazebo** (sim + navigation + `lot_map` running as in section 3):
+
+```bash
+ros2 run signpark_learning rl_node --ros-args -p seed:=1 -p model:=src/signpark_learning/policies/her_v6/best.zip
+ros2 run signpark_navigation park P04 --method rl           # standalone policy (method B)
+ros2 run signpark_navigation park P04 --method rl_handoff   # planner drives close, policy parks
+ros2 run signpark_navigation run_trials P04 P05 L01 A02 --method rl_handoff --repeats 3
+```
+
+`rl_handoff` is a stop-gap while the standalone policy cannot yet park from aisle starts: the planner
+drives to 4 m in front of the spot (parallel: 3 m along an exit path) and the policy parks from there.
+It is logged under its own method name. The node brakes and holds once the car meets the training
+success condition (episodes end there, so the policy never learned to stand still).
 
 ---
 

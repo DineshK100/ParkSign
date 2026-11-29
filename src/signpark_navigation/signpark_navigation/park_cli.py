@@ -16,7 +16,7 @@ from signpark_msgs.action import Park
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('spot')
-    ap.add_argument('--method', default='planner', choices=['planner', 'rl'])
+    ap.add_argument('--method', default='planner', choices=['planner', 'rl', 'rl_handoff'])
     ap.add_argument('--ignore-sign', action='store_true')
     a, ros_args = ap.parse_known_args()
     rclpy.init(args=ros_args)

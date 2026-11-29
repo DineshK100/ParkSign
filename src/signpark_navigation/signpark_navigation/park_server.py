@@ -1,8 +1,12 @@
 """Park action server (/signpark/park).
 
-Goal: spot_id + method ("planner" | "rl") + ignore_sign (sign-blind baseline for E3).
-  planner: Nav2 Smac Hybrid-A* (Reeds-Shepp) -> segment-wise pure pursuit -> final alignment
-  rl:      hands the goal to the RL policy node (/signpark/rl_command) and supervises it
+Goal: spot_id + method ("planner" | "rl" | "rl_handoff") + ignore_sign (sign-blind baseline for E3).
+  planner:    Nav2 Smac Hybrid-A* (Reeds-Shepp) -> segment-wise pure pursuit -> final alignment
+  rl:         hands the goal to the RL policy node (/signpark/rl_command) and supervises it
+              (standalone learned parking from wherever the car is: method B)
+  rl_handoff: the planner drives to a pose close to the spot (maneuver.rl_handoff_path), then the RL
+              policy parks from there. A stop-gap while the standalone policy cannot yet park from
+              aisle starts; logged under its own method name so it is never mixed up with "rl".
 Both methods are measured the same way (odometry + exact collision check against the lot
 geometry) and every trial is appended to results/park_trials.csv.
 """
@@ -33,7 +37,7 @@ from signpark_gazebo.world_gen import obstacles
 from signpark_msgs.action import Park
 from signpark_msgs.msg import LotState
 from signpark_navigation.maneuver import (ParkGoal, complies, default_class, heading_error_deg, park_goal,
-                                         wrap)
+                                         rl_handoff_path, wrap)
 from signpark_navigation.tracker import SegmentFollower, TrackerConfig, split_segments, to_twist
 
 
@@ -55,6 +59,8 @@ class ParkServer(Node):
         self.pos_tol = p('position_tolerance', 0.25).value
         self.yaw_tol = p('heading_tolerance_deg', 5.0).value
         self.rl_timeout = p('rl_timeout', 60.0).value
+        self.handoff_distance = p('rl_handoff_distance', 4.0).value  # m out of the spot (rl_handoff)
+        self.handoff_parallel = p('rl_handoff_parallel_length', 3.0).value  # m along the exit path
         self.approach = p('straight_approach', 2.5).value   # m, 0 disables the staging pose
         self.max_replans = p('max_replans', 4).value         # replan at each cusp
         self.reverse_gain = p('reverse_steer_gain', 1.0).value  # >1 compensates weak reverse steering
@@ -222,6 +228,8 @@ class ParkServer(Node):
 
         if req.method == 'rl':
             ok, msg = self.run_rl(gh, spot, goal, account)
+        elif req.method == 'rl_handoff':
+            ok, msg = self.run_rl_handoff(gh, spot, goal, account)
         else:
             ok, msg = self.run_planner(gh, goal, account)
         self.stop(0.5)
@@ -250,14 +258,16 @@ class ParkServer(Node):
             gh.abort()
         return res
 
-    def run_planner(self, gh, goal, account):
+    def run_planner(self, gh, goal, account, staging=True, finish=True):
+        """staging=False: plan straight to `goal`; finish=False: stop after the planned path (no
+        position corrections, no final alignment) - both used to drive to the rl_handoff pose."""
         fb = Park.Feedback()
         fb.phase = 'planning'
         gh.publish_feedback(fb)
         # Perpendicular / angled spots: plan to a staging pose in front of the spot and finish
         # with a straight move in, like a human driver (much more precise than ending on an arc).
         straight, target = None, goal
-        if self.approach > 0 and goal.geometry != 'parallel':
+        if staging and self.approach > 0 and goal.geometry != 'parallel':
             d = -1.0 if goal.sign_class == 'back_in' else 1.0   # +1: drive in forwards, -1: reverse in
             ux, uy = math.cos(goal.yaw), math.sin(goal.yaw)
             target = ParkGoal(goal.x - d * self.approach * ux, goal.y - d * self.approach * uy, goal.yaw,
@@ -289,6 +299,8 @@ class ParkServer(Node):
                 seg_count += 1
             if not last:
                 continue
+            if not finish:
+                return True, ''
             x, y, yaw, _ = self.odom
             # Heading alone is fixed in the spot by align(); replan only when the position is off
             # (lateral error, which the in-spot moves cannot remove) or the heading is far off.
@@ -401,6 +413,23 @@ class ParkServer(Node):
         self.get_logger().info(f'aligned: pos err {math.hypot(x - goal.x, y - goal.y):.2f} m, '
                                f'yaw err {heading_error_deg(yaw, goal.yaw):.1f} deg')
         return True
+
+    def run_rl_handoff(self, gh, spot, goal, account):
+        path = rl_handoff_path(spot, goal, self.car, distance=self.handoff_distance,
+                               parallel_length=self.handoff_parallel)
+        blocked = [q for q in path[5:] if self.obs.collides(car_polygon(self.car, *q))]
+        if blocked:
+            # never seen with the default distances; plain RL from here is the honest fallback
+            self.get_logger().warn('rl_handoff: handoff path blocked, running the policy from here')
+            return self.run_rl(gh, spot, goal, account)
+        hx, hy, hyaw = path[-1]
+        handoff = ParkGoal(hx, hy, hyaw, goal.sign_class, 'rl handoff pose', goal.geometry)
+        self.get_logger().info(f'rl_handoff: planner to ({hx:.2f}, {hy:.2f}, {math.degrees(hyaw):.0f} deg)')
+        ok, msg = self.run_planner(gh, handoff, account, staging=False, finish=False)
+        if not ok:
+            return False, f'handoff: {msg}'
+        self.stop(0.3)
+        return self.run_rl(gh, spot, goal, account)
 
     def run_rl(self, gh, spot, goal, account):
         cmd = {'active': True, 'spot_id': spot.id, 'goal': [goal.x, goal.y, goal.yaw]}

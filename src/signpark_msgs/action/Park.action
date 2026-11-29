@@ -1,6 +1,6 @@
 # Goal
 string spot_id
-string method            # "planner" (Hybrid-A*) | "rl" (learned policy)
+string method            # "planner" (Hybrid-A*) | "rl" (learned policy) | "rl_handoff" (planner, then policy)
 bool ignore_sign         # true = sign-blind baseline (E3)
 ---
 # Result

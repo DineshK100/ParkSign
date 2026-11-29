@@ -18,5 +18,6 @@ setup(
         'train = signpark_learning.train:main',
         'evaluate = signpark_learning.evaluate:main',
         'check_lidar = signpark_learning.check_lidar:main',
+        'rl_node = signpark_learning.rl_node:main',
     ]},
 )

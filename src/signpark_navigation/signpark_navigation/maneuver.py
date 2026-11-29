@@ -51,3 +51,41 @@ def complies(final_yaw, spot, sign_class, tol_deg=30.0) -> bool:
     """Did the car end in the orientation the sign requires (e.g. nose out for back-in)?"""
     req = wrap(spot.yaw + (math.pi if sign_class == 'back_in' else 0.0))
     return heading_error_deg(final_yaw, req) <= tol_deg
+
+
+def rl_handoff_path(spot, goal: ParkGoal, car, distance=4.0, parallel_length=3.0, ds=0.05):
+    """Where the planner hands over to the RL policy in the 'rl_handoff' method, and the straight /
+    exit path from the goal to it (for a collision check). Matches the RL training curriculum's
+    level-2 starts (signpark_learning/env.py), which the level-2 policies park from reliably:
+      perpendicular / angled: backed straight out of the spot by `distance` m, goal heading
+      parallel: `parallel_length` m along an exit path (short reverse, forward arc towards the
+                aisle - on the left of the goal heading - and counter-steer).
+    2D check of her_v3/final.zip from these poses (30 per case): perpendicular / angled at 4 m 100%;
+    parallel 100% at 3.0 m but 77% at 3.5, 27% at 4.0 and 67% (33% collisions) at 6.5 m, where a
+    driver would start the reverse S. So for parallel the default hands over a car that is only
+    slightly pulled out of the spot: the planner does most of that maneuver.
+    Returns a list of (x, y, yaw) from the goal to the handoff pose (last element)."""
+    if spot.geometry == 'parallel':
+        k = 0.9 * car.max_steer
+        plan = [(-1, 0.0, 0.5), (1, k, 2.5), (1, -k, 2.5), (1, 0.0, 3.0)]
+    else:
+        plan = [(-1 if goal.sign_class != 'back_in' else 1, 0.0, distance)]
+        parallel_length = distance
+    x, y, yaw = goal.x, goal.y, goal.yaw
+    out, s = [(x, y, yaw)], 0.0
+    for direction, steer, length in plan:
+        kappa = math.tan(steer) / car.wheelbase
+        for _ in range(int(round(length / ds))):
+            d = direction * ds
+            if abs(kappa) < 1e-9:
+                x, y = x + d * math.cos(yaw), y + d * math.sin(yaw)
+            else:
+                nyaw = yaw + d * kappa
+                x += (math.sin(nyaw) - math.sin(yaw)) / kappa
+                y += (math.cos(yaw) - math.cos(nyaw)) / kappa
+                yaw = nyaw
+            s += ds
+            out.append((x, y, wrap(yaw)))
+            if s >= parallel_length - 1e-9:
+                return out
+    return out

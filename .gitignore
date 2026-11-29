@@ -6,6 +6,6 @@ __pycache__/
 *.egg-info/
 .venv/
 runs/
-src/signpark_learning/policies/*.zip
-src/signpark_learning/policies/tb/
+src/signpark_learning/policies/*
+!src/signpark_learning/policies/.gitkeep
 results/

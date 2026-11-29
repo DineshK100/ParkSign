@@ -244,3 +244,110 @@ def test_gymnasium_and_sb3_env_checkers():
     from stable_baselines3.common.env_checker import check_env as sb3_check
     gym_check(ParkingEnv(seed=0), skip_render_check=True)
     sb3_check(ParkingEnv(seed=0), warn=True)
+
+
+def test_low_levels_start_outside_the_spot_on_the_way_in():
+    """Level 0-2 starts are backed out along the way in, never sideways-offset inside the spot."""
+    from signpark_learning.env import APPROACH_LEVELS
+    env = ParkingEnv(cfg=SimConfig(randomize=False), seed=5)
+    for level in range(3):
+        for geom, cls in CASES:
+            if geom == 'parallel':
+                continue
+            (d0, d1), r2, ry = APPROACH_LEVELS[geom][level]
+            for _ in range(15):
+                env.reset(options={'geometry': geom, 'sign_class': cls, 'level': level})
+                xs, ys, yaws = env.sim.pose_spot(noise=False)
+                gx, gy, gyaw = env.sim.goal_spot()
+                assert d0 - 1e-6 <= gx - xs <= d1 + 1e-6 and abs(ys - gy) <= r2 + 1e-6
+                assert abs(math.degrees(wrap(yaws - gyaw))) <= ry + 1e-6
+
+
+def test_parallel_starts_lie_on_an_exit_path():
+    """Parallel level 0-2 starts: out on the aisle side, distance from the goal growing with the level,
+    and reachable (the exit path itself was collision-checked)."""
+    env = ParkingEnv(cfg=SimConfig(randomize=True), seed=6)
+    med = []
+    for level in range(3):
+        d = []
+        for _ in range(40):
+            env.reset(options={'geometry': 'parallel', 'sign_class': 'parallel', 'level': level})
+            xs, ys, yaws = env.sim.pose_spot(noise=False)
+            gx, gy, gyaw = env.sim.goal_spot()
+            assert ys - gy > -0.15                      # not towards the curb
+            assert abs(math.degrees(wrap(yaws - gyaw))) < 60
+            d.append(math.hypot(xs - gx, ys - gy))
+        med.append(np.median(d))
+    assert med[0] < med[1] < med[2]
+
+
+# --- Reeds-Shepp reward ---------------------------------------------------------------------------
+
+def test_reeds_shepp_known_lengths():
+    from signpark_learning.reeds_shepp import rs_distance
+    r = 3.95
+    assert np.isclose(rs_distance(0, 0, 0, 5, 0, 0, r), 5.0)
+    assert np.isclose(rs_distance(0, 0, 0, -5, 0, 0, r), 5.0)            # reversing is allowed
+    a = 0.7
+    assert np.isclose(rs_distance(0, 0, 0, r * np.sin(a), r * (1 - np.cos(a)), a, r), r * a)
+    assert rs_distance(0, 0, 0, 0, 0.3, 0, r) > 2.0                       # no sideways moves
+
+
+def test_reeds_shepp_is_the_cost_to_go():
+    """Bellman check on random poses: no short move of length eps lowers the distance by more than
+    eps, and some move lowers it by ~eps (= the distance is the true kinematic cost-to-go, so the
+    reward has no local optimum away from the goal)."""
+    from signpark_learning.reeds_shepp import rs_distance
+    r, eps, n = 3.95, 0.05, 1500
+    rng = np.random.default_rng(0)
+    x, y, th = rng.uniform(-12, 12, n), rng.uniform(-12, 12, n), rng.uniform(-np.pi, np.pi, n)
+    d = rs_distance(x, y, th, 0, 0, 0, r)
+    assert np.all(np.isfinite(d)) and np.all(d >= np.hypot(x, y) - 1e-9)
+    best = np.full(n, np.inf)
+    for k in (-1 / r, 0.0, 1 / r):
+        for s in (eps, -eps):
+            if k == 0:
+                x1, y1, th1 = x + s * np.cos(th), y + s * np.sin(th), th
+            else:
+                th1 = th + k * s
+                x1, y1 = x + (np.sin(th1) - np.sin(th)) / k, y - (np.cos(th1) - np.cos(th)) / k
+            d1 = rs_distance(x1, y1, th1, 0, 0, 0, r)
+            assert np.all(d1 >= d - eps - 1e-6)
+            best = np.minimum(best, d1)
+    assert np.all(d - best >= eps - 2e-3)
+
+
+def test_rs_reward_punishes_near_misses():
+    """The her_v1-v3 trap: a car next to the goal but 0.3 m off sideways must look far from it."""
+    from signpark_learning.sim import goal_vector
+    env = ParkingEnv(seed=0)
+    sc = env.cfg.pos_scale
+    goal = goal_vector(0.0, 0.0, 0.0, sc)
+    inside = env.rs_to_goal(goal_vector(0.08, -0.1, math.radians(2), sc), goal)
+    near_miss = env.rs_to_goal(goal_vector(0.0, 0.3, 0.0, sc), goal)
+    backed_out = env.rs_to_goal(goal_vector(-3.0, 0.0, 0.0, sc), goal)   # aligned, 3 m out of the spot
+    assert inside == 0.0
+    assert near_miss > 1.0                     # Euclidean: 0.3 m
+    assert backed_out < near_miss + 3.0        # backing out to re-enter is not a big detour
+    legacy = ParkingEnv(seed=0, reward_mode='highway')
+    assert legacy.collision_penalty == 2.0 and legacy.success_reward == 1.0
+
+
+def test_rl_handoff_poses_are_free_and_in_training_range():
+    """The planner -> policy handoff (park_server 'rl_handoff') must be collision free and look like
+    the curriculum's level-2 starts the policies were trained on."""
+    from signpark_learning.sim import to_spot_frame
+    from signpark_navigation.maneuver import ParkGoal, rl_handoff_path
+    env = ParkingEnv(cfg=SimConfig(randomize=False), seed=3)
+    for geom, cls in [('perpendicular', 'head_in'), ('perpendicular', 'back_in'), ('angled', 'angled'),
+                      ('parallel', 'parallel')]:
+        env.reset(options={'geometry': geom, 'sign_class': cls, 'level': 0})
+        ep = env.sim.ep
+        path = rl_handoff_path(ep.spot, ParkGoal(*ep.goal, cls, '', geom), env.car)
+        assert not any(env.sim.collides(*q) for q in path[1:])
+        hx, hy, hyaw = path[-1]
+        if geom != 'parallel':
+            gx, gy, _ = to_spot_frame(ep.spot, *ep.goal)
+            sx, sy, _ = to_spot_frame(ep.spot, hx, hy, hyaw)
+            assert math.isclose(gx - sx, 4.0, abs_tol=0.06) and abs(sy - gy) < 1e-6   # 4 m out, centered
+            assert math.isclose(hyaw, ep.goal[2], abs_tol=1e-6)
