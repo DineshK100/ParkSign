@@ -3,10 +3,13 @@
 Publishes /signpark/lot_state (LotState, latched) and /signpark/lot_markers (RViz).
 Params: reveal_signs (bool) - start with ground-truth sign classes (skip the scan; for
         testing parking on its own).
-Occupancy currently comes from the scenario file (ground truth).
-TODO: estimate occupancy from the lidar instead.
+        occupancy_source - "lidar" (default): estimated from /scan + /odom (occupancy.py), a spot
+        is "unknown" until seen; "ground_truth": from the scenario file.
+In simulation the estimate is compared with the scenario and the accuracy is logged.
 """
 import math
+
+import numpy as np
 
 import rclpy
 from geometry_msgs.msg import Point
@@ -14,8 +17,14 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from visualization_msgs.msg import Marker, MarkerArray
 
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import LaserScan
+
 from signpark_msgs.msg import LotState, SignReading, SpotInfo
-from signpark_perception.common import declare_scenario
+from signpark_perception.common import declare_scenario, yaw_from_quat
+from signpark_perception.occupancy import OccupancyMap
+
+LIDAR_X = 1.35   # m ahead of base_link (car.yaml lidar xyz)
 
 COLORS = {
     'unknown': (0.6, 0.6, 0.6), 'head_in': (0.1, 0.8, 0.2), 'back_in': (0.2, 0.4, 1.0),
@@ -32,6 +41,12 @@ class LotMap(Node):
         for s in self.lot.spots:
             self.info[s.id] = dict(cls=s.sign_class if reveal else 'unknown', text='', conf=1.0 if reveal else 0.0)
         self.highlight = ''
+        self.occ_source = self.declare_parameter('occupancy_source', 'lidar').value
+        self.occ = OccupancyMap()
+        self.pose = None
+        if self.occ_source == 'lidar':
+            self.create_subscription(Odometry, '/odom', self.on_odom, 20)
+            self.create_subscription(LaserScan, '/scan', self.on_scan, 5)
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.pub = self.create_publisher(LotState, '/signpark/lot_state', latched)
         self.mpub = self.create_publisher(MarkerArray, '/signpark/lot_markers', latched)
@@ -45,6 +60,26 @@ class LotMap(Node):
         if m.spot_id in self.info and m.sign_class != 'unknown':
             self.info[m.spot_id] = dict(cls=m.sign_class, text=m.text_read, conf=m.confidence)
             self.publish()
+
+    def on_odom(self, m):
+        p = m.pose.pose
+        self.pose = (p.position.x, p.position.y, yaw_from_quat(p.orientation))
+
+    def on_scan(self, m):
+        if self.pose is None:
+            return
+        x, y, yaw = self.pose
+        ox, oy = x + LIDAR_X * math.cos(yaw), y + LIDAR_X * math.sin(yaw)
+        angles = yaw + m.angle_min + np.arange(len(m.ranges)) * m.angle_increment
+        if self.occ.update(self.lot.spots, ox, oy, angles, np.asarray(m.ranges), m.range_min):
+            self.log_accuracy()
+            self.publish()
+
+    def log_accuracy(self):
+        seen = [s for s in self.lot.spots if self.occ.state(s.id) != 'unknown']
+        ok = sum((self.occ.state(s.id) == 'occupied') == s.occupied for s in seen)
+        self.get_logger().info(f'occupancy (lidar): {len(seen)}/{len(self.lot.spots)} spots seen, '
+                               f'{ok}/{len(seen)} match the scenario')
 
     def on_selected(self, m):
         self.highlight = m.data
@@ -61,7 +96,11 @@ class LotMap(Node):
             sp.center.x, sp.center.y, sp.center.theta = s.cx, s.cy, s.yaw
             sp.width, sp.length = s.width, s.length
             sp.sign_class, sp.sign_text, sp.sign_confidence = i['cls'], i['text'], float(i['conf'])
-            sp.occupied = s.occupied
+            if self.occ_source == 'lidar':
+                state = self.occ.state(s.id)
+                sp.occupied, sp.occupancy_known = state == 'occupied', state != 'unknown'
+            else:
+                sp.occupied, sp.occupancy_known = s.occupied, True
             sp.dist_to_entrance = float(self.lot.dist_to_entrance(s))
             st.spots.append(sp)
         self.pub.publish(st)
@@ -98,7 +137,7 @@ class LotMap(Node):
             t.pose.position.x, t.pose.position.y, t.pose.position.z = sp.center.x, sp.center.y, 1.0
             t.scale.z = 0.6
             t.color.r = t.color.g = t.color.b = t.color.a = 1.0
-            t.text = f'{sp.id}\n{sp.sign_class}' + (' [occ]' if sp.occupied else '')
+            t.text = f'{sp.id}\n{sp.sign_class}' + (' [occ]' if sp.occupied else ('' if sp.occupancy_known else ' [?]'))
             arr.markers.append(t)
         return arr
 

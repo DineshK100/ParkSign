@@ -65,8 +65,10 @@ global_costmap:
         map_subscribe_transient_local: true
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        # >= circumscribed radius (base_link is the rear axle) so Smac can skip full footprint
-        # checks far from obstacles; steep decay keeps narrow spots cheap.
+        # >= circumscribed radius (base_link is the rear axle: 3.71 m) so Smac can skip full
+        # footprint checks far from obstacles. Smac also needs a non-zero cost at that radius:
+        # 252 * exp(-k * (3.71 - 0.9 inscribed)) >= 1 needs k <= 1.97 (k = 8 gave ~0 and the
+        # "Inflation layer ... not set sufficiently" error, i.e. full footprint checks everywhere).
         inflation_radius: 4.2
-        cost_scaling_factor: 8.0
+        cost_scaling_factor: 1.8
       always_send_full_costmap: true

@@ -116,8 +116,12 @@ def main():
         if not node.spots:
             print('no /signpark/lot_state - is lot_map running?')
             return
+        unseen = [s.id for s in node.spots.values() if not s.occupancy_known]
+        if unseen:
+            print(f'occupancy unknown (not seen by the lidar yet, skipped): {unseen} - run scan_route first')
         spots += [s.id for s in node.spots.values()
-                  if not s.occupied and (a.include_no_parking or s.sign_class != 'no_parking') and s.id not in spots]
+                  if s.occupancy_known and not s.occupied
+                  and (a.include_no_parking or s.sign_class != 'no_parking') and s.id not in spots]
     blind = {'no': [False], 'yes': [True], 'both': [False, True]}[a.ignore_sign]
     n_ok = n = 0
     for r in range(a.repeats):

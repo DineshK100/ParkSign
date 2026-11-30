@@ -58,7 +58,7 @@ class ParkServer(Node):
         self.lot = load_scenario(os.path.join(sdir, 'scenario.yaml'))
         self.pos_tol = p('position_tolerance', 0.25).value
         self.yaw_tol = p('heading_tolerance_deg', 5.0).value
-        self.rl_timeout = p('rl_timeout', 60.0).value
+        self.rl_timeout = p('rl_timeout', 90.0).value   # wall s; Gazebo runs at ~0.7x real time here (training episodes: 40 s sim)
         self.handoff_distance = p('rl_handoff_distance', 4.0).value  # m out of the spot (rl_handoff)
         self.handoff_parallel = p('rl_handoff_parallel_length', 3.0).value  # m along the exit path
         self.approach = p('straight_approach', 2.5).value   # m, 0 disables the staging pose
@@ -206,8 +206,10 @@ class ParkServer(Node):
             res.sign_class_used = cls
             self.log_csv(req, spot, res, spot.sign_class == 'no_parking', refused=True)
             return fail('spot is marked NO PARKING')
-        if spot.occupied:
-            return fail('spot is occupied')
+        # occupancy as perceived (lot_map: lidar by default); the scenario's ground truth only
+        # decides which spots run_trials tries
+        if known is not None and known.occupancy_known and known.occupied:
+            return fail('spot is occupied (lidar)')
         goal = park_goal(spot, cls, self.car)
         self.say_pub.publish(String(data=f'Parking in {spot.id}: the sign says {cls.replace("_", "-")}, so I will {goal.description}.'))
         self.get_logger().info(f'{spot.id}: {cls} -> goal ({goal.x:.2f}, {goal.y:.2f}, {math.degrees(goal.yaw):.0f} deg) via {req.method}')

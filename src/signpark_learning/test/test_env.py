@@ -351,3 +351,28 @@ def test_rl_handoff_poses_are_free_and_in_training_range():
             sx, sy, _ = to_spot_frame(ep.spot, hx, hy, hyaw)
             assert math.isclose(gx - sx, 4.0, abs_tol=0.06) and abs(sy - gy) < 1e-6   # 4 m out, centered
             assert math.isclose(hyaw, ep.goal[2], abs_tol=1e-6)
+
+
+def test_lidar_spot_occupancy_matches_scenario():
+    """lot_map's lidar occupancy estimate (signpark_perception.occupancy), fed with the 2D sim's
+    Gazebo-equivalent scans from poses along the aisles, must match the scenario for every spot."""
+    from signpark_gazebo.collision import ObstacleSet, car_polygon
+    from signpark_gazebo.lot import load_layout, make_scenario
+    from signpark_gazebo.world_gen import obstacles
+    from signpark_perception.occupancy import OccupancyMap
+    sim = ParkingSim(SimConfig(randomize=False))
+    beams = -math.pi + np.arange(360) * (2 * math.pi / 360)
+    for seed in (1, 2):
+        lot = make_scenario(load_layout(), seed)
+        rects = list(obstacles(lot))
+        segs, obs = obstacle_segments(rects), ObstacleSet(rects)
+        om, b = OccupancyMap(), lot.bounds
+        for y in np.linspace(b['ymin'] + 3, b['ymax'] - 3, 6):
+            for x in np.linspace(b['xmin'] + 3, b['xmax'] - 3, 14):
+                if obs.collides(car_polygon(sim.car, x, y, 0.0)):
+                    continue
+                ox, oy = x + 1.35, y
+                r = cast_rays(ox, oy, beams, segs, 25.0)
+                om.update(lot.spots, ox, oy, beams, np.where(r >= 25.0, np.inf, r))
+        for s in lot.spots:
+            assert om.state(s.id) == ('occupied' if s.occupied else 'free'), (seed, s.id)

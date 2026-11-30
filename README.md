@@ -13,7 +13,7 @@ CSC 591 final project.
 | `signpark_gazebo` | Parking-lot generator (random occupancy and signs per seed), Gazebo world, bridge, RViz |
 | `signpark_perception` | Sign reader (Ollama VLM / Claude / OCR), lot map, sign-accuracy evaluation (E1) |
 | `signpark_navigation` | Hybrid-A* planner (Nav2 Smac) + path tracker, `park` action server, scan route, batch trials + report (E2/E3) |
-| `signpark_learning` | RL policy (SAC+HER): 2D training environment, training, evaluation; ROS node not written yet |
+| `signpark_learning` | RL policy (SAC+HER): 2D training environment, Reeds-Shepp reward, training, evaluation, `rl_node` for Gazebo |
 | `signpark_interaction` | Voice/LLM spot selection, not written yet |
 
 ---
@@ -292,12 +292,13 @@ ollama stop qwen2.5vl:3b      # free GPU memory used by the VLM
 | Part | State |
 |---|---|
 | Simulator, lot generator, sensors | working |
-| Planner parking, all four maneuvers | working: 87 trials on seeds 1-3; all 72 parking attempts succeeded within 0.13 m / 1.5° (median 0.04 m, 1°), 0 collisions; the other 15 were correct "no parking" refusals |
+| Planner parking, all four maneuvers | working: final run (lidar occupancy, seeds 1-3, 92 trials) parked 36/37 sign-aware attempts, median 0.04 m / 1.1°; the one failure (P06, seed 1, head-in) touched a neighbour and timed out. Earlier run (ground-truth occupancy): 72/72 |
 | Sign reader (Ollama `qwen2.5vl:3b`) in the sim | working: 18/18 signs on seed 1, then parking on the VLM-read signs |
-| E3 sign-aware vs. sign-blind | sign-aware 100% correct behaviour, sign-blind 54% (wrong way in back-in spots, parks in "no parking" spots) |
+| E3 sign-aware vs. sign-blind | final run: sign-aware 39/40 correct (97.5%), sign-blind 18/40 (45%): parks head-in in back-in spots and parks in all 15 "no parking" spots |
+| Lidar spot occupancy | working: 18/18 spots correct on each of seeds 1-3 after one drive down the aisle (`occupancy.py`) |
 | E1 on **real** sign photos | waiting for photos in `src/signpark_gazebo/signs/<class>/` (only synthetic placeholders so far) |
 | OCR baseline | code done; needs `sudo apt install tesseract-ocr` |
-| RL policy | 2D environment, training and evaluation done and tested; not trained yet; ROS node not written |
+| RL policy (her_v7, 1M steps) | 2D success 85/72/48/8% from level 0/1/2/3 (aisle) starts. Gazebo, seed 1: standalone 0/12 from the aisle (planner 12/12), planner hand-off 11/12. Write-up: `docs/report_rl.md` |
 | Voice + LLM spot selection | not started |
 
 Results: `results/park_trials.csv` (trials after the fixes below),

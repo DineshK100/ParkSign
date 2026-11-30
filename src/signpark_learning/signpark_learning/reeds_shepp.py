@@ -13,6 +13,8 @@ are computed, for numpy arrays of relative poses at once.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 _ZERO = 10 * np.finfo(float).eps
@@ -159,3 +161,131 @@ def rs_distance(x0, y0, yaw0, x1, y1, yaw1, radius):
     """Reeds-Shepp distance (m) between poses 0 and 1 (symmetric) for a minimum turning radius."""
     x, y, phi = relative_pose(x0, y0, yaw0, x1, y1, yaw1)
     return radius * rs_length_unit(x / radius, y / radius, phi)
+
+
+# --- scalar version (env.step computes one reward per step: numpy's per-call overhead made the
+# vectorized code ~0.9 ms per pose, more than the rest of the step). Same formulas, plain floats. ----
+
+def _m2p(x):
+    v = math.fmod(x, 2 * math.pi)
+    if v < -math.pi:
+        v += 2 * math.pi
+    elif v > math.pi:
+        v -= 2 * math.pi
+    return v
+
+
+def _tau_omega_s(u, v, xi, eta, phi):
+    delta = _m2p(u - v)
+    a = math.sin(u) - math.sin(delta)
+    b = math.cos(u) - math.cos(delta) - 1.0
+    t1 = math.atan2(eta * a - xi * b, xi * a + eta * b)
+    t2 = 2.0 * (math.cos(delta) - math.cos(v) - math.cos(u)) + 3.0
+    tau = _m2p(t1 + math.pi) if t2 < 0 else _m2p(t1)
+    return tau, _m2p(tau - u + v - phi)
+
+
+def _s_lpsplp(x, y, phi):
+    xi, eta = x - math.sin(phi), y - 1.0 + math.cos(phi)
+    u, t = math.hypot(xi, eta), math.atan2(eta, xi)
+    v = _m2p(phi - t)
+    return abs(t) + abs(u) + abs(v) if t >= -_ZERO and v >= -_ZERO else math.inf
+
+
+def _s_lpsprp(x, y, phi):
+    xi, eta = x + math.sin(phi), y - 1.0 - math.cos(phi)
+    u1, t1 = xi * xi + eta * eta, math.atan2(eta, xi)
+    if u1 < 4.0:
+        return math.inf
+    u = math.sqrt(u1 - 4.0)
+    t = _m2p(t1 + math.atan2(2.0, u))
+    v = _m2p(t - phi)
+    return abs(t) + abs(u) + abs(v) if t >= -_ZERO and v >= -_ZERO else math.inf
+
+
+def _s_lprml(x, y, phi):
+    xi, eta = x - math.sin(phi), y - 1.0 + math.cos(phi)
+    u1, theta = math.hypot(xi, eta), math.atan2(eta, xi)
+    if u1 > 4.0:
+        return math.inf
+    u = -2.0 * math.asin(min(1.0, 0.25 * u1))
+    t = _m2p(theta + 0.5 * u + math.pi)
+    v = _m2p(phi - t + u)
+    return abs(t) + abs(u) + abs(v) if t >= -_ZERO and u <= _ZERO else math.inf
+
+
+def _s_lprupLumrm(x, y, phi):
+    xi, eta = x + math.sin(phi), y - 1.0 - math.cos(phi)
+    rho = 0.25 * (2.0 + math.hypot(xi, eta))
+    if rho > 1.0:
+        return math.inf
+    u = math.acos(rho)
+    t, v = _tau_omega_s(u, -u, xi, eta, phi)
+    return abs(t) + 2 * abs(u) + abs(v) if t >= -_ZERO and v <= _ZERO else math.inf
+
+
+def _s_lprumlumrp(x, y, phi):
+    xi, eta = x + math.sin(phi), y - 1.0 - math.cos(phi)
+    rho = (20.0 - xi * xi - eta * eta) / 16.0
+    if rho < 0.0 or rho > 1.0:
+        return math.inf
+    u = -math.acos(rho)
+    if u < -0.5 * math.pi:
+        return math.inf
+    t, v = _tau_omega_s(u, u, xi, eta, phi)
+    return abs(t) + 2 * abs(u) + abs(v) if t >= -_ZERO and v >= -_ZERO else math.inf
+
+
+def _s_lprmsmlm(x, y, phi):
+    xi, eta = x - math.sin(phi), y - 1.0 + math.cos(phi)
+    rho, theta = math.hypot(xi, eta), math.atan2(eta, xi)
+    if rho < 2.0:
+        return math.inf
+    r = math.sqrt(rho * rho - 4.0)
+    u = 2.0 - r
+    t = _m2p(theta + math.atan2(r, -2.0))
+    v = _m2p(phi - 0.5 * math.pi - t)
+    ok = t >= -_ZERO and u <= _ZERO and v <= _ZERO
+    return abs(t) + 0.5 * math.pi + abs(u) + abs(v) if ok else math.inf
+
+
+def _s_lprmsmrm(x, y, phi):
+    xi, eta = x + math.sin(phi), y - 1.0 - math.cos(phi)
+    rho, theta = math.hypot(-eta, xi), math.atan2(xi, -eta)
+    if rho < 2.0:
+        return math.inf
+    t = theta
+    u = 2.0 - rho
+    v = _m2p(t + 0.5 * math.pi - phi)
+    ok = t >= -_ZERO and u <= _ZERO and v <= _ZERO
+    return abs(t) + 0.5 * math.pi + abs(u) + abs(v) if ok else math.inf
+
+
+def _s_lprmslmrp(x, y, phi):
+    xi, eta = x + math.sin(phi), y - 1.0 - math.cos(phi)
+    rho = math.hypot(xi, eta)
+    if rho < 2.0:
+        return math.inf
+    u = 4.0 - math.sqrt(rho * rho - 4.0)
+    if u > _ZERO:
+        return math.inf
+    t = _m2p(math.atan2((4.0 - u) * xi - 2.0 * eta, -2.0 * xi + (u - 4.0) * eta))
+    v = _m2p(t - phi)
+    return abs(t) + math.pi + abs(u) + abs(v) if t >= -_ZERO and v >= -_ZERO else math.inf
+
+
+def _s_four(f, x, y, phi):
+    return min(f(x, y, phi), f(-x, y, -phi), f(x, -y, -phi), f(-x, -y, phi))
+
+
+def rs_length_unit_scalar(x, y, phi):
+    """rs_length_unit() for one pose (plain floats, ~20x faster than the array version on one pose)."""
+    x, y, phi = float(x), float(y), float(phi)
+    c, s = math.cos(phi), math.sin(phi)
+    xb, yb = x * c + y * s, x * s - y * c
+    return min(_s_four(_s_lpsplp, x, y, phi), _s_four(_s_lpsprp, x, y, phi),
+               _s_four(_s_lprml, x, y, phi), _s_four(_s_lprml, xb, yb, phi),
+               _s_four(_s_lprupLumrm, x, y, phi), _s_four(_s_lprumlumrp, x, y, phi),
+               _s_four(_s_lprmsmlm, x, y, phi), _s_four(_s_lprmsmrm, x, y, phi),
+               _s_four(_s_lprmsmlm, xb, yb, phi), _s_four(_s_lprmsmrm, xb, yb, phi),
+               _s_four(_s_lprmslmrp, x, y, phi))

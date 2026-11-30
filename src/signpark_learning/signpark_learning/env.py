@@ -23,7 +23,7 @@ car shuffling back and forth, and success plateaued at ~65%. From outside the sp
 error is corrected on the way in, like a driver (and like the planner hand-over) does.
 
 Reward (reward_mode='rs', default), per step:
-    -rs_scale * d_RS  - collision_penalty * collision - gear_change_penalty * gear change
+    -rs_scale * d_RS^rs_power  - collision_penalty * collision - gear_change_penalty * gear change
     + success_reward on the success step (which ends the episode)
 d_RS is the Reeds-Shepp distance (reeds_shepp.py: shortest forward/reverse path at the car's minimum
 turning radius, no obstacles) from the car to the edge of the success tolerance around the goal.
@@ -36,7 +36,11 @@ re-enter ~-17): perpendicular plateaued at ~67% at level 2, and from aisle start
 (where the car drives straight in) were learned. her_v5 added a time cost and a 5x success/collision
 weight to the same Euclidean distance on a pre-trained model: the policy froze. Along the optimal
 Reeds-Shepp path d_RS shrinks by exactly the distance driven, so the reward has no such trap
-(obstacles aside), and stopping anywhere but the goal always costs rs_scale * d_RS per step.
+(obstacles aside), and stopping anywhere but the goal always costs rs_scale * d_RS^rs_power per step.
+rs_power = 0.5 (like highway-env's p = 0.5) keeps the last decimetres worth driving: her_v6 used
+-0.1 * d_RS and stalled at level 1 with near misses (0.3-0.6 m along the spot, rocking back and forth)
+because 0.3 m short of the goal cost only ~0.03 per step. Any increasing function of d_RS keeps the
+no-trap property (it still decreases along the optimal path).
 """
 from __future__ import annotations
 
@@ -46,7 +50,7 @@ import gymnasium as gym
 import numpy as np
 from gymnasium import spaces
 
-from signpark_learning.reeds_shepp import rs_length_unit
+from signpark_learning.reeds_shepp import rs_length_unit, rs_length_unit_scalar
 from signpark_learning.sim import (CarState, ParkingSim, SimConfig, build_observation, from_spot_frame)
 from signpark_navigation.maneuver import wrap
 
@@ -87,7 +91,8 @@ class ParkingEnv(gym.Env):
     metadata = {'render_modes': []}
 
     def __init__(self, cfg: SimConfig | None = None, level: int = 0,
-                 geometry_weights: dict | None = None, reward_mode: str = 'rs', rs_scale: float = 0.1,
+                 geometry_weights: dict | None = None, reward_mode: str = 'rs', rs_scale: float = 0.3,
+                 rs_power: float = 0.5,
                  reward_weights=(1.0, 1.0, 0.3, 0.3), reward_p: float = 0.5,
                  collision_penalty: float | None = None, success_reward: float | None = None,
                  gear_change_penalty: float | None = None, terminate_on_collision: bool = False,
@@ -104,6 +109,7 @@ class ParkingEnv(gym.Env):
             raise ValueError(f'reward_mode must be one of {list(REWARD_DEFAULTS)}')
         self.reward_mode = reward_mode
         self.rs_scale = rs_scale
+        self.rs_power = rs_power
         self.turn_radius = self.car.min_turning_radius
         dc, ds, dg = REWARD_DEFAULTS[reward_mode]
         self.collision_penalty = dc if collision_penalty is None else collision_penalty
@@ -281,6 +287,8 @@ class ParkingEnv(gym.Env):
         tpsi = math.radians(tpsi)
         ex, ey, epsi = ex - np.clip(ex, -tx, tx), ey - np.clip(ey, -ty, ty), epsi - np.clip(epsi, -tpsi, tpsi)
         r = self.turn_radius
+        if np.ndim(ex) == 0:      # env.step: one pose (the array version is ~50x slower on one)
+            return r * rs_length_unit_scalar(ex / r, ey / r, epsi)
         return r * rs_length_unit(ex / r, ey / r, epsi)
 
     def compute_reward(self, achieved_goal, desired_goal, info):
@@ -295,7 +303,7 @@ class ParkingEnv(gym.Env):
         slow = np.array([i.get('speed', 0.0) <= self.cfg.stop_speed for i in infos], dtype=np.float64)
         success = self._tolerance_mask(achieved, desired) * slow
         if self.reward_mode == 'rs':
-            dist = self.rs_scale * self.rs_to_goal(achieved, desired)
+            dist = self.rs_scale * np.power(self.rs_to_goal(achieved, desired), self.rs_power)
         else:
             dist = np.power(np.abs(achieved - desired) @ self.w, self.p)
         r = (-dist * (1.0 - success) + self.success_reward * success

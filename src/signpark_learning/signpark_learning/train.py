@@ -43,9 +43,14 @@ def parse_args(argv=None):
     ap.add_argument('--no-curriculum', action='store_true', help='stay at --level')
     ap.add_argument('--promote-at', type=float, default=0.8, help='success rate to move up a level')
     ap.add_argument('--window', type=int, default=300, help='episodes in the promotion success-rate window')
+    ap.add_argument('--level-patience', type=int, default=0,
+                    help='promote anyway after this many steps at a level (0 = only on --promote-at); '
+                         'guarantees a fixed-budget run reaches level 3 (the deployment start distribution)')
     ap.add_argument('--geometries', default='perpendicular,parallel,angled')
     ap.add_argument('--reward', choices=['rs', 'highway'], default='rs',
                     help="rs: Reeds-Shepp distance (default); highway: highway-env's Euclidean pose distance")
+    ap.add_argument('--rs-scale', type=float, default=0.3, help='rs reward: -scale * d_RS^power per step')
+    ap.add_argument('--rs-power', type=float, default=0.5, help='her_v6 used --rs-scale 0.1 --rs-power 1')
     ap.add_argument('--no-randomize', action='store_true', help='disable domain randomization')
     ap.add_argument('--eval-every', type=int, default=50_000)
     ap.add_argument('--eval-episodes', type=int, default=10, help='per case (4 cases)')
@@ -79,6 +84,7 @@ def make_env_fn(args, rank):
         cfg = SimConfig(randomize=not args.no_randomize)
         geoms = {g: 1.0 for g in args.geometries.split(',')}
         env = ParkingEnv(cfg, level=args.level, geometry_weights=geoms, reward_mode=args.reward,
+                         rs_scale=args.rs_scale, rs_power=args.rs_power,
                          seed=args.seed + 1000 * rank)
         return Monitor(env, info_keywords=('is_success',))
     return _f
@@ -149,6 +155,7 @@ def main(argv=None):
         def __init__(self):
             super().__init__()
             self.level = args.level
+            self.level_start = None
             self.recent = collections.deque(maxlen=args.window)
             self.best = -1.0
             if resume_state is not None and os.path.exists(os.path.join(out, 'best.json')):
@@ -163,6 +170,7 @@ def main(argv=None):
             # on --resume num_timesteps starts at the checkpoint's count, not 0
             self.next_eval = self.num_timesteps + args.eval_every
             self.next_ckpt = self.num_timesteps + args.checkpoint_every
+            self.level_start = (resume_state or {}).get('level_start', self.num_timesteps)
 
         def _on_step(self):
             for info in self.locals['infos']:
@@ -179,9 +187,14 @@ def main(argv=None):
                 self.logger.record_mean(f'park_{st["geometry"]}/success', float(st['success']))
                 self.logger.record_mean(f'park_level{st["level"]}/success', float(st['success']))
             self.logger.record('curriculum/level', self.level)
-            if (not args.no_curriculum and self.level < args.max_level and len(self.recent) == self.recent.maxlen
-                    and np.mean(self.recent) >= args.promote_at):
+            ready = len(self.recent) == self.recent.maxlen and np.mean(self.recent) >= args.promote_at
+            patience = args.level_patience and self.num_timesteps - self.level_start >= args.level_patience
+            if not args.no_curriculum and self.level < args.max_level and (ready or patience):
+                if not ready:
+                    print(f'[curriculum] step {self.num_timesteps}: level {self.level} patience reached '
+                          f'(success {np.mean(self.recent) if self.recent else 0:.2f})', flush=True)
                 self.level += 1
+                self.level_start = self.num_timesteps
                 self.recent.clear()
                 self.training_env.env_method('set_level', self.level)
                 print(f'[curriculum] step {self.num_timesteps}: level -> {self.level}', flush=True)
@@ -197,7 +210,7 @@ def main(argv=None):
         def checkpoint(self):
             path = os.path.join(out, f'ckpt_{self.num_timesteps}.zip')
             self.model.save(path)
-            st = dict(step=self.num_timesteps, level=self.level, model=path, buffer=None)
+            st = dict(step=self.num_timesteps, level=self.level, level_start=self.level_start, model=path, buffer=None)
             if args.save_buffer:
                 st['buffer'] = os.path.join(out, 'replay_buffer.pkl')
                 tmp = st['buffer'] + '.tmp.pkl'
