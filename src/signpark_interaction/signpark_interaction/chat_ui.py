@@ -5,7 +5,11 @@ into a structured request, a legal spot is chosen from the live lot map, and the
     ros2 run signpark_interaction chat --ros-args -p parser:=keywords     # no LLM
 
 Needs the simulator, navigation and lot_map running (README section 3) and `ollama serve`.
-Params: model, host, parser (llm|keywords), default_method (planner|rl|rl_handoff).
+Params: model, host, parser (llm|keywords), default_method (planner|rl|rl_handoff),
+        keep_alive (Ollama; '30m' default). On a machine with < 12 GB of RAM and no GPU, unload the model
+        once after the sign-reading scan (`ollama stop qwen2.5vl:3b`): reading images grows it to ~5 GB
+        and Gazebo then swaps until driving times out; reloaded for text only it stays ~3 GB.
+        keep_alive '0' (unload after every request) is not a fix: Ollama hung under memory pressure.
 """
 import queue
 import threading
@@ -33,7 +37,8 @@ class ChatNode(Node):
         host = p('host', 'http://localhost:11434').value
         kind = p('parser', 'llm').value
         self.default_method = p('default_method', 'planner').value
-        self.parser = KeywordParser() if kind == 'keywords' else LLMParser(self.model, host)
+        keep = p('keep_alive', '30m').value
+        self.parser = KeywordParser() if kind == 'keywords' else LLMParser(self.model, host, keep_alive=keep)
         self.ui = ui_queue
         self.lot = None
         self.car_xy = None

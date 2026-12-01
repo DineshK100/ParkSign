@@ -378,6 +378,41 @@ models), `results/e4_commands_vl.csv` (VL model), `results/e4_commands_prompt_v1
 In Gazebo (VL model, CPU shared with the simulator) a request takes ~3.5 s: "parallel park please,
 closest to me" -> L01, parked 0.08 m / 1.1°.
 
+## 7c. Full demo test (typed requests -> park, planner and RL)
+
+```bash
+ollama serve &                     # if not running
+bash scripts/demo_e2e.sh 1         # ~1 h on the CPU-only VM -> results/demo_e2e/transcript.txt
+```
+
+Seed 1, everything live: Gazebo, navigation, `lot_map` with **VLM-read** signs (no ground truth),
+the sign reader, `rl_node` (her_v3, for the hand-off). The script types requests through the same node
+the chat window uses: two requests before the scan (nothing may be assumed free), the scan drive,
+then one park per maneuver with the planner and one with the RL hand-off. It also scores the sign
+crops the camera saved (`results/demo_e2e/e1_sim_crops.txt`).
+
+**Result (2026-12-01):** signs read in the lot 15/18 (P01 and P04, the "Please park nose to wall"
+photo, read as parallel; P08 left unread), occupancy 18/18; 7 of 8 parks:
+
+| | Back-in | Head-in | Parallel | Angled |
+|---|---|---|---|---|
+| Hybrid-A* | P02 0.03 m (from the end of the aisle) | P06 failed (known tracking issue) | L01 0.10 m | A01 0.03 m |
+| RL hand-off | P05 0.07 m | P04 0.08 m (sign misread as parallel; same nose-in pose) | L01 0.22 m | A01 0.06 m |
+
+Requests took 7-10 s to understand. Refusals worked ("park in P09" -> no parking).
+
+**Machine-dependent notes** (measured on the 8 GB, 5-core, CPU-only VM; on a machine with more RAM
+or an NVIDIA GPU the memory step is unnecessary and sign reading is much faster, ~2 s per sign on a GPU):
+- **Below ~12 GB of RAM:** unload the model once after the scan, before typing requests:
+  `ollama stop qwen2.5vl:3b` (the script does this automatically below 12 GB; `--low-memory on|off`
+  overrides). Reading 18 images grows the model to ~5 GB; Gazebo then swaps and every maneuver times
+  out (seen in this run before the fix). `keep_alive 0` is not a fix (Ollama hung on unload).
+  With plenty of RAM, the text-only `qwen2.5:3b` can also be used for requests
+  (`chat --ros-args -p model:=qwen2.5:3b`), but one model is simpler and was as accurate (E4).
+- Avoid P06 head-in on seed 1: "head in, far from the entrance" picks it and the tracker fails
+  there; "head in near the entrance" picks P04.
+- Sign reading on the CPU-only VM: ~70-110 s per sign while Gazebo runs (~25 min per scan).
+
 ---
 
 ## 8. Useful commands
@@ -412,7 +447,8 @@ python -m pytest src/signpark_learning/test src/signpark_interaction/test -q   #
 | Parking right after the scan drive | working: when no path is found from the far end of the aisle, the car backs up straight until the spot is 8 m ahead and replans (`park_server.reposition`). Verified: P02 back-in 0.07 m, L01 parallel 0.04 m, A02 angled 0.05 m (`scripts/test_aisle_end.sh`) |
 | Lidar spot occupancy | working: 18/18 spots correct on each of seeds 1-3 after one drive down the aisle |
 | E1 sign reading, real photos | 23/24 (95.8%) on sign crops and 23/24 on full photos (`qwen2.5vl:3b`, zero-shot); the one error is "Please park nose to wall" -> parallel |
-| Sign reading in the lot (sign_reader + scan) | earlier: 18/18 on seed 1 with the synthetic placeholders (GPU machine). Not yet repeated with the real-photo boards on this VM |
+| Sign reading in the lot (sign_reader + scan) | real-photo boards, seed 1, this VM: 15/18 (2 "nose to wall" read as parallel, 1 unread), no dangerous misread; ~70-110 s per sign while Gazebo runs (section 7c) |
+| Full demo (typed requests -> park) | 7/8 parks, one per maneuver with the planner and the RL hand-off (section 7c) |
 | E3 sign-aware vs. sign-blind | sign-aware 39/40 correct (97.5%), sign-blind 18/40 (45%): head-in in back-in spots, parks in "no parking" spots |
 | RL policy (her_v7, 1M steps) | 2D success 85/72/48/8% from level 0/1/2/3 (aisle) starts. Gazebo seed 1: standalone 0/12 from the aisle (planner 12/12), planner hand-off 11/12. Write-up: `docs/report_rl.md` |
 | Typed commands (E4) | working with the single VL model: 98% / 100% correct spot (tuning / held-out), never an occupied, unseen or no-parking spot; in Gazebo "parallel park please, closest to me" -> L01, 0.08 m |
@@ -423,15 +459,12 @@ python -m pytest src/signpark_learning/test src/signpark_interaction/test -q   #
 Not counting the paper (author names, workload split, page count in Overleaf, and the planner's
 median planning time in the Efficiency paragraph). In order of value:
 
-1. **Full in-lot run with the real-photo signs on this VM.** `sign_reader` + `scan_route` with
-   `reveal_signs:=false`, then a typed command and parking on the VLM-read signs. Every part works on
-   its own (E1 on the same photos offline, typed commands and parking in Gazebo), but the sign reader
-   has not run in Gazebo since the boards show real photos, and on this CPU it will take ~15-30 s
-   per sign (18 signs, ~5-10 min per scan). Check: 18/18 (or which ones fail), memory with Gazebo +
-   the VL model reading images. This is the one claim the paper marks as "not yet repeated".
-   Measure the planner's planning time from `nav.log` during this run (paper placeholder).
-2. **Typed commands with the RL methods in Gazebo.** "park in A02 with the hand-off" with `rl_node`
-   running. Only the planner path has been run end to end.
+1. **Sign misreads in the lot (optional).** A geometry check in `lot_map` would turn impossible
+   readings ("parallel" on a perpendicular spot, as P01/P04) into "unknown" / a re-query. P08's crop
+   is legible ("PARK FACE IN ONLY") but came back "unknown" twice: check it offline (small crop?).
+   Measure the planner's planning time from `results/demo_e2e/nav3.log` (paper placeholder).
+2. **Typed commands with the standalone RL method** ("with the learned policy"). The hand-off was
+   run end to end (section 7c); standalone RL stops short from the aisle anyway (0/12).
 3. **Head-in from the end of the aisle.** The reposition fallback was verified for back-in,
    parallel and angled, not head-in.
 4. **Optional:** OCR baseline for E1 (`sudo apt install tesseract-ocr`, then `--backends ollama ocr`);

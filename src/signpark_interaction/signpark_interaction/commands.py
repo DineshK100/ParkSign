@@ -200,8 +200,9 @@ def _ollama(host, model, messages, fmt, timeout, temperature=0.0, keep_alive='30
 class LLMParser:
     name = 'llm'
 
-    def __init__(self, model='qwen2.5vl:3b', host='http://localhost:11434', timeout=120.0):
-        self.model, self.host, self.timeout = model, host, timeout
+    def __init__(self, model='qwen2.5vl:3b', host='http://localhost:11434', timeout=120.0, keep_alive='30m'):
+        """keep_alive: how long Ollama keeps the model loaded after an answer (Ollama's format)."""
+        self.model, self.host, self.timeout, self.keep_alive = model, host, timeout, keep_alive
         self.last_latency = 0.0
         self.last_raw = ''
 
@@ -214,7 +215,8 @@ class LLMParser:
     def parse(self, text: str) -> Request:
         t0 = time.time()
         try:
-            self.last_raw = _ollama(self.host, self.model, self.messages(text), SCHEMA, self.timeout)
+            self.last_raw = _ollama(self.host, self.model, self.messages(text), SCHEMA, self.timeout,
+                                    keep_alive=self.keep_alive)
             d = json.loads(self.last_raw)
         except Exception as e:     # network / JSON errors -> unknown, never a guessed spot
             self.last_raw = f'error: {e}'
