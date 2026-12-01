@@ -35,7 +35,7 @@ Tested on Ubuntu 24.04, ROS 2 Jazzy, Gazebo Harmonic.
 ```bash
 sudo apt install ros-jazzy-desktop ros-jazzy-ros-gz ros-jazzy-nav2-bringup \
                  ros-jazzy-nav2-smac-planner python3.12-venv python3-colcon-common-extensions
-sudo apt install tesseract-ocr   # optional: only for the OCR baseline (not run yet)
+sudo apt install tesseract-ocr   # optional: only for the OCR baseline in E1
 ```
 
 ### Python venv
@@ -219,12 +219,20 @@ Images are downscaled to at most 768 px before they go to the VLM (the vision en
 with the pixel count; on this CPU-only VM that is ~14-27 s per sign crop and ~40 s per full photo).
 Add `--include-synthetic` to also score the `synthetic_*` placeholders.
 
-**Results (qwen2.5vl:3b, CPU):**
+**Results (CPU-only VM):**
 
-| Set | Accuracy | Errors |
-|---|---|---|
-| Cropped signs (24) | **23/24 (95.8%)**: back-in, parallel, angled, no parking all correct | "Please park nose to wall" read correctly but classified as parallel |
-| Full photos (24) | **23/24 (95.8%)**: the same single error | same |
+| Method | Input | Accuracy | Time per image | Notes |
+|---|---|---|---|---|
+| **qwen2.5vl:3b** | sign crops (24) | **23/24 (96%)** | 14-27 s | only error: "Please park nose to wall" read correctly but classified parallel |
+| **qwen2.5vl:3b** | full photos (24) | **23/24 (96%)** | ~40 s | the same single error |
+| Tesseract OCR + keyword rules | sign crops (24) | 9/24 (38%) | ~3 s | mostly fails to extract text (angles, wear, clutter, non-Latin); rules miss "FACE IN", "60° ANGLE ... FRONT TO KERB" -> head-in |
+| Tesseract OCR + keyword rules | full photos (24) | 7/24 (29%) | ~6 s | |
+| qwen2.5vl:3b | camera crops in the lot (21 crops of 18 signs) | 15/21 (71%) | ~60 s | small (~140 px) camera crops are the main gap; see section 7c |
+
+The OCR keyword rules were written before the photos were collected and were not tuned on them.
+Rows: `results/e1_real_signs*.csv` (VLM), `results/e1_ocr_signs*.csv` (OCR),
+`results/demo_e2e/e1_sim_crops.csv` (camera crops). In the lot (section 7c) the map ended with
+15/18 signs correct (2 "nose to wall" -> parallel, 1 unread), and no dangerous misreading.
 
 ---
 
@@ -443,10 +451,10 @@ python -m pytest src/signpark_learning/test src/signpark_interaction/test -q   #
 | Part | State |
 |---|---|
 | Simulator, lot generator, sensors | working; scenarios for a seed are fixed (do not depend on the sign images; test `test_scenarios_do_not_depend_on_sign_images`) |
-| Planner parking, all four maneuvers | working: E2/E3 (lidar occupancy, seeds 1-3, 92 trials) parked 36/37 sign-aware attempts, median 0.04 m / 1.1°; the one failure (P06 seed 1, head-in) touched a neighbour and timed out |
+| Planner parking, all four maneuvers | working: E2/E3 (lidar occupancy, seeds 1-3, 92 trials) parked 36/37 sign-aware attempts, median 0.04 m / 1.1°; the one failure (P06 seed 1, head-in) touched a neighbour and timed out. Planning time: median 0.09 s, max 0.5 s (77 goals) |
 | Parking right after the scan drive | working: when no path is found from the far end of the aisle, the car backs up straight until the spot is 8 m ahead and replans (`park_server.reposition`). Verified: P02 back-in 0.07 m, L01 parallel 0.04 m, A02 angled 0.05 m (`scripts/test_aisle_end.sh`) |
 | Lidar spot occupancy | working: 18/18 spots correct on each of seeds 1-3 after one drive down the aisle |
-| E1 sign reading, real photos | 23/24 (95.8%) on sign crops and 23/24 on full photos (`qwen2.5vl:3b`, zero-shot); the one error is "Please park nose to wall" -> parallel |
+| E1 sign reading, real photos | VLM 23/24 on sign crops and on full photos (`qwen2.5vl:3b`, zero-shot; the one error is "Please park nose to wall" -> parallel); OCR baseline 9/24 and 7/24; camera crops in the lot 15/21 |
 | Sign reading in the lot (sign_reader + scan) | real-photo boards, seed 1, this VM: 15/18 (2 "nose to wall" read as parallel, 1 unread), no dangerous misread; ~70-110 s per sign while Gazebo runs (section 7c) |
 | Full demo (typed requests -> park) | 7/8 parks, one per maneuver with the planner and the RL hand-off (section 7c) |
 | E3 sign-aware vs. sign-blind | sign-aware 39/40 correct (97.5%), sign-blind 18/40 (45%): head-in in back-in spots, parks in "no parking" spots |
@@ -456,19 +464,18 @@ python -m pytest src/signpark_learning/test src/signpark_interaction/test -q   #
 
 ## What's left (code and verification)
 
-Not counting the paper (author names, workload split, page count in Overleaf, and the planner's
-median planning time in the Efficiency paragraph). In order of value:
+Not counting the paper (author names, workload split, page count in Overleaf). Nothing here is
+needed for the results; in order of value:
 
 1. **Sign misreads in the lot (optional).** A geometry check in `lot_map` would turn impossible
    readings ("parallel" on a perpendicular spot, as P01/P04) into "unknown" / a re-query. P08's crop
-   is legible ("PARK FACE IN ONLY") but came back "unknown" twice: check it offline (small crop?).
-   Measure the planner's planning time from `results/demo_e2e/nav3.log` (paper placeholder).
+   is legible ("PARK FACE IN ONLY") but comes back "unknown" (reproduced offline on both crops; the
+   full photo is read correctly): larger camera crops would likely fix it.
 2. **Typed commands with the standalone RL method** ("with the learned policy"). The hand-off was
    run end to end (section 7c); standalone RL stops short from the aisle anyway (0/12).
 3. **Head-in from the end of the aisle.** The reposition fallback was verified for back-in,
    parallel and angled, not head-in.
-4. **Optional:** OCR baseline for E1 (`sudo apt install tesseract-ocr`, then `--backends ollama ocr`);
-   more real parallel / back-in sign photos (2 and 4 now); E2/E3 on more seeds.
+4. **Optional:** more real parallel / back-in sign photos (2 and 4 now); E2/E3 on more seeds.
 
 **Decided not to fix: head-in tracking failures (P06 seed 1, P02 seed 2).** On tight multi-point
 head-in maneuvers the tracker drifts and touches a neighbour (the planned paths are collision-free).
