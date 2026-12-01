@@ -29,25 +29,26 @@
 
 % =====================================================================
 \begin{abstract}
-Parking lots often restrict \emph{how} a car may park: some spots are posted ``back-in only'',
-others are parallel, angled, or ``no parking''. Autonomous parking systems usually ignore these
-signs and park in the geometrically natural way. We present SignPark, a ROS~2 and Gazebo system in
-which a car-like (Ackermann) robot reads the parking sign of each spot with a vision-language model
-(VLM), detects which spots are occupied with its lidar, and parks the way the sign requires. Sign
-reading uses a local Qwen2.5-VL 3B model on camera crops that are projected from known sign-post
-positions. Occupancy comes from a voting estimator over lidar returns and free-space rays. The sign
-only changes the goal pose, so a single motion layer handles all four maneuvers: head-in, back-in,
-parallel, and angled. We compare two motion layers. Method~A is a Hybrid-A* planner (Nav2 Smac,
-Reeds-Shepp motion model) with a pure-pursuit tracker and a final alignment stage. Method~B is a
-goal-conditioned reinforcement learning (RL) policy (SAC with Hindsight Experience Replay) trained in
-a fast 2D simulator that shares the car, lot geometry, and collision checker with Gazebo. In
-simulation, the VLM read 18/18 signs and the lidar estimator classified 18/18 spots correctly on each
-of three scenarios. The planner parked 36 of 37 attempts within a median 0.04~m and 1.1$^\circ$, and sign-aware parking behaved correctly in 97.5\% of trials against 45\% for a sign-blind
-baseline. The RL policy is precise near the spot (85\% success from short starts) but parks only 8\%
-of starts from the aisle, and none in Gazebo; with the planner driving the first part, the same
-learned controller parks 11/12 runs. We trace most RL failures to reward design. A Euclidean goal
-distance makes stopping optimal for non-holonomic maneuvers. We replace it with a Reeds-Shepp
-distance reward that provably removes this trap, and discuss what remains.
+Parking lots restrict \emph{how} a car may park: spots are posted ``back-in only'', parallel,
+angled, or ``no parking''. Autonomous parking systems ignore these signs. We present
+SignPark, a ROS~2 and Gazebo system in which a car-like robot reads each spot's sign with a local
+vision-language model (VLM), detects occupied spots with its lidar, takes a typed request from the
+driver, and parks the way the sign requires. One Qwen2.5-VL 3B model both reads the signs and parses
+the request into a structured record, from which a deterministic chooser picks a legal spot. The sign
+only changes the goal pose, so one motion layer handles head-in, back-in, parallel and angled
+parking. We compare two motion layers: a Hybrid-A* planner (Method~A),
+and a goal-conditioned reinforcement learning (RL) policy (SAC with Hindsight Experience Replay)
+trained in a fast 2D simulator that shares the car, lot and collision checker with Gazebo
+(Method~B). The VLM classified 23 of 24 real sign photographs correctly. The lidar estimator
+labelled all 18 spots correctly in each of three lots. Typed requests led to the correct spot in
+98\% and 100\% of development and held-out requests, while the same model choosing spots itself
+picked illegal ones in 44\% of cases. The planner parked 36 of 37 attempts within a median 0.04~m
+and 1.1$^\circ$, and sign-aware parking was correct in 97.5\% of trials against 45\% for a
+sign-blind baseline. The RL policy succeeds in 85\% of starts near the spot but only 8\% from the
+aisle, and in none of the Gazebo aisle runs. With the planner driving the first part, it parks
+11 of 12. We trace the RL failures to reward design: a Euclidean goal distance makes stopping
+optimal for non-holonomic maneuvers, and we replace it with a Reeds-Shepp distance reward that
+provably removes this trap.
 \end{abstract}
 
 % =====================================================================
@@ -66,12 +67,14 @@ occupied. It must (i)~read every sign from its cameras, (ii)~determine occupancy
 and (iii)~park in a chosen spot with the maneuver that the spot's sign requires, collision-free and
 within a pose tolerance (0.25~m, 5$^\circ$). We formulate three research questions:
 \begin{itemize}
-  \item \textbf{RQ1 (perception):} Can a small, local VLM read parking signs reliably enough to
-        drive parking decisions? \todo{E1 on real photos}
+  \item \textbf{RQ1 (perception):} Can a small, local VLM read real parking signs reliably enough
+        to drive parking decisions?
   \item \textbf{RQ2 (sign-aware parking):} How accurate is sign-aware parking for all four
         maneuver types, and how much does sign awareness matter compared to a sign-blind system?
   \item \textbf{RQ3 (learning vs.\ planning):} Can a learned, goal-conditioned RL policy replace a
         classical Hybrid-A* planner for these maneuvers, and where does it fail?
+  \item \textbf{RQ4 (language interface):} Can a small local language model turn a typed request
+        (``back in somewhere near the entrance'') into a correct and legal spot choice?
 \end{itemize}
 
 Our approach separates \emph{what} to do from \emph{how} to move. Perception (VLM sign reading and
@@ -84,7 +87,9 @@ Our contributions are: (1)~an end-to-end sign-aware parking pipeline in ROS~2/Ga
 reader and a lidar occupancy estimator; (2)~a quantitative evaluation of sign-aware versus sign-blind
 parking; (3)~a careful study of a SAC+HER parking policy, including a diagnosis of why the
 standard Euclidean goal reward makes stopping optimal for non-holonomic maneuvers, and a
-Reeds-Shepp-distance reward that removes this trap.
+Reeds-Shepp-distance reward that removes this trap; (4)~a typed-command interface in which the
+language model only parses the request and a deterministic chooser picks the spot, evaluated
+against a keyword baseline and against letting the model pick the spot itself.
 
 Section~\ref{sec:related} reviews related work, Section~\ref{sec:approach} describes the system,
 Section~\ref{sec:experiments} presents the experiments, and Section~\ref{sec:conclusion} concludes.
@@ -104,7 +109,12 @@ learning~\cite{bengio2009} over the start distribution is a standard remedy for 
 
 \textbf{Vision-language models for robotics.} Recent VLMs such as Qwen2.5-VL~\cite{bai2025} read
 text and symbols in images zero-shot, which makes them attractive for reading open-vocabulary
-signage. We compare against an OCR baseline (Tesseract).
+signage.
+
+\textbf{Language interfaces for robots.} SayCan~\cite{ahn2022} grounds a language model's proposals
+in what the robot can actually do. We follow the same principle with a simpler split: the model
+only extracts the driver's preferences into a fixed schema, and a deterministic program enforces
+the lot's rules.
 
 % =====================================================================
 \section{Approach}\label{sec:approach}
@@ -120,6 +130,8 @@ signage. We compare against an OCR baseline (Tesseract).
   \node[box, right=of lidar] (occ) {Occupancy\\estimator};
   \node[box, right=12mm of $(vlm)!0.5!(occ)$] (map) {Lot map\\(signs,\\occupancy)};
   \node[box, right=of map] (goal) {Sign $\to$\\goal pose};
+  \node[box, below=4mm of map] (cmd) {Typed request\\(LLM + chooser)};
+  \draw[->] (cmd) -| (goal);
   \node[box, above right=2mm and 6mm of goal] (plan) {A: Hybrid-A*\\+ tracker};
   \node[box, below right=2mm and 6mm of goal] (rl) {B: SAC+HER\\policy};
   \draw[->] (cam) -- (vlm);
@@ -130,8 +142,9 @@ signage. We compare against an OCR baseline (Tesseract).
   \draw[->] (goal) -- (plan);
   \draw[->] (goal) -- (rl);
 \end{tikzpicture}
-\caption{SignPark pipeline. Perception builds a lot map. The sign class of the chosen spot becomes a
-goal pose, which either motion layer executes. The same checker scores both.}
+\caption{SignPark pipeline. Perception builds a lot map. A typed request selects a spot. The sign
+class of that spot becomes a goal pose, which either motion layer executes. The same checker scores
+both.}
 \label{fig:pipeline}
 \end{figure}
 
@@ -183,6 +196,22 @@ spot centre. A no-parking sign makes the park server refuse the request. The \em
 baseline (E3) replaces the sign with the natural class for the geometry (head-in for
 perpendicular).
 
+\subsection{Typed Spot Selection}
+
+The driver types a request into a text box. The same Qwen2.5-VL 3B model that reads the signs
+turns it into a fixed record, so the system needs only one model: action (park, list, stop, unknown), an optional
+spot id, the maneuver (head-in, back-in, parallel, angled, or any), a distance preference
+(entrance, car, far from the entrance, or any), the motion method, and spots to avoid. The answer is
+constrained by a JSON schema with enumerated values, and the prompt contains four examples. The
+model never chooses a spot unless the driver names one. A deterministic chooser then selects a spot
+from the live lot map. The sign must have been read and must allow parking, the lidar must have
+seen the spot and found it free (an unseen spot is never assumed free), and the sign must match the
+requested maneuver. The remaining spots are
+ranked by the distance preference. A named spot that breaks a rule is refused, with the reason and
+the nearest legal alternative. By construction, a misunderstood request can lead to the wrong
+legal spot, but never to an occupied or no-parking one. The chosen spot and method go to the same
+park action as in all other experiments, so the interface works with both motion layers.
+
 \subsection{Method A: Hybrid-A* Planner}
 
 We use the Nav2 Smac Hybrid-A* planner with the Reeds-Shepp motion model (72 heading bins, minimum
@@ -194,7 +223,11 @@ square entries, and if the staging pose is unreachable it falls back to planning
 The path is split at direction changes, and each segment is followed by a pure-pursuit tracker with
 a speed-dependent lookahead (0.8--1.6~m). After the last segment, a final alignment stage corrects
 the heading with short forward/reverse moves at full steering lock, collision-checking each move
-first. If the position is still off, the planner replans. One configuration fix was necessary: the
+first. If the position is still off, the planner replans. After the scan drive the car stands at
+the far end of the aisle, facing away from most spots. From there a single search that turns around,
+drives back up to 36~m and maneuvers exceeded the planner's iteration budget. If no path is found,
+the car therefore backs straight up the aisle, collision-checked, until the spot is 8~m ahead, and
+plans again. One configuration fix was necessary: the
 inflation layer's cost-scaling factor had to be lowered (8.0$\to$1.8), so that the cost at the
 footprint's circumscribed radius stays above the planner's threshold; otherwise Smac rejects the
 costmap.
@@ -277,11 +310,45 @@ teleports the car back to the start and waits until it is at rest.
 
 \subsection{E1: Sign Reading}
 
-In the simulated lot (seed~1), Qwen2.5-VL 3B read \textbf{18/18} signs correctly during one drive
-along the scan route, at about 2~s per sign while Gazebo was rendering (0.5~s offline). Parking then
-used the VLM-read signs instead of ground truth.
-\todo{E1 on real sign photographs: accuracy and confusion matrix for Ollama vs.\ OCR, once the
-photos are collected (\texttt{src/signpark\_gazebo/signs/<class>/}).}
+\textbf{Real photographs.} We collected 24 openly licensed photographs of real parking signs from
+Flickr (via Openverse) and Wikimedia Commons and labelled them by hand: 4 back-in, 5 head-in,
+4 angled, 2 parallel and 9 no parking. We kept hard cases on purpose: motion blur, a rusted sign, a
+sign covered in stickers, steep viewing angles, a second sign in the same view, Dutch, Japanese and
+Indonesian text, and a symbol-only European no-stopping sign. Real parallel-parking signs are rare in
+open collections, so that class has only two images, both non-English. Each photo is evaluated
+twice: cropped to the sign, as the sign reader sees it in the lot, and as the full uncropped scene.
+The model is used zero-shot with the same prompt and schema as in the simulation, and images are
+downscaled to at most 768~px.
+
+\begin{table}[t]
+\caption{E1: Qwen2.5-VL 3B on 24 real sign photos (zero-shot, CPU).}
+\label{tab:e1}
+\centering
+\footnotesize
+\begin{tabular}{@{}lccccc|c@{}}
+\toprule
+Input & Head & Back & Par. & Ang. & No P. & All \\
+      & (5) & (4) & (2) & (4) & (9) & (24) \\
+\midrule
+Sign crop  & 4 & 4 & 2 & 4 & 9 & 23 (95.8\%) \\
+Full photo & 4 & 4 & 2 & 4 & 9 & 23 (95.8\%) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:e1} shows the results. On the crops the model was wrong only once: it transcribed
+``Please park nose to wall'' perfectly but classified it as parallel. This is a semantic error, not
+a reading error. Explicit wording (``HEAD IN'', ``BACK-IN'', ``FRONT END'', ``FACE IN'') was always
+classified correctly, as were the foreign-language signs, the rusted and sticker-covered signs, and
+the symbol-only sign. On the full photos, where the sign is often a small part of a street scene
+with other signs in view, the result was identical, with the same single error. The cost is latency: on this CPU-only VM a crop takes about
+14--27~s and a full photo about 40~s, against about 2~s per sign on a GPU. With 24 images the class
+estimates are coarse, and the parallel class in particular rests on two examples.
+
+\textbf{In the simulated lot.} On an earlier GPU machine, the model read all 18 signs of seed~1
+(synthetic placeholder signs) during one drive along the scan route, at about 2~s per sign, and
+parking then used the VLM-read signs instead of ground truth. The lot's sign boards now show the
+real photographs, and this end-to-end run has not yet been repeated with them.
 
 \subsection{Lidar Occupancy}
 
@@ -341,6 +408,58 @@ and the segment timed out. The planned paths were collision-free, so the failure
 tight multi-segment paths. A tighter tracking tolerance, or replanning after a deviation, would
 likely fix it. Parallel spots need the most direction changes (median 6.5) and the most time.
 Angled spots need none.
+
+\subsection{E4: Typed Spot Selection}
+
+We wrote 50 typed requests, each with a hand-labelled gold record: 34 for developing the prompt and
+16 held out. The held-out requests were written before any prompt tuning and never used for it.
+They include named spots in several spellings (``spot 5'', ``stall A5'', ``L1''), implicit
+maneuvers (``I want to be able to drive straight out when I leave'' means back-in), exclusions,
+method requests, lists, stops and off-topic text. Every request is scored on the three scenarios
+(true signs and occupancy, car at the spawn). The gold spot is what the chooser returns for the gold
+record. A system is correct if it ends with the gold spot, or, like the gold, with no spot or the
+same non-parking action. We compare a keyword grammar, the parser with the chooser using
+text-only Qwen2.5 1.5B and 3B~\cite{qwen2024} and the system's Qwen2.5-VL 3B, and a \emph{direct}
+variant, in which the model sees the full spot table with signs, occupancy and distances and names
+the spot itself (schema-constrained to a valid id or ``none'').
+
+\begin{table}[t]
+\caption{E4: typed requests (50 requests $\times$ 3 lots). ``Illegal'' = an occupied or no-parking
+spot, or one whose sign forbids the requested maneuver. Latency on the VM without Gazebo.}
+\label{tab:e4}
+\centering
+\footnotesize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+System & \multicolumn{2}{c}{Correct spot} & Illegal & Latency \\
+       & dev & held-out & & \\
+\midrule
+Keyword grammar          & 73\% & 54\% & 3\% & $<$1~ms \\
+Qwen2.5 1.5B + chooser   & 88\% & 96\% & 2\% & 0.6~s \\
+Qwen2.5 3B + chooser     & 95\% & 100\% & 2\% & 1.1~s \\
+Qwen2.5-VL 3B + chooser  & \textbf{98\%} & \textbf{100\%} & 2\% & 1.3~s \\
+Qwen2.5 3B, direct       & 36\% & 28\% & 44\% & 0.7~s \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:e4} shows the results. The parser-plus-chooser design with the text-only 3B model
+chose the correct spot for 95\% of the development requests and all held-out requests. The VL model
+did as well (98\% and 100\%). It is built on the same 3B language model, and its few extra
+misparses were harmless, such as adding the obvious maneuver to a named angled spot. We therefore
+use one model for signs and requests. This matters on our 8~GB machine: the VL model alone needs
+about 5~GB while working, and a second loaded model would not fit next to Gazebo. The keyword grammar
+fails on paraphrases (``diagonal'', ``stall A5'', ``trunk should face the aisle''). Its held-out
+score is lower because those requests were not written with its rules in mind. Letting the model
+pick the spot directly fails badly: it chose an illegal spot in 44\% of the requests, typically an
+occupied spot or a back-in spot for a head-in request. A 3B model cannot reliably apply several
+constraints across an 18-row table. The chooser's few illegal outcomes are legal spots with the
+wrong maneuver, after a misparse such as reading ``drive straight out when I leave'' as head-in.
+Prompt design mattered. The first prompt invented a learned-policy method and spot ids that the
+driver never mentioned (56\% exact records on the development set). Stating that every field keeps
+its default unless the driver asks for something else raised this to 91\%. In Gazebo with the VL
+model, ``parallel park please, closest to me'' was parsed in 3.4~s on the CPU shared with the
+simulator, selected L01, and the planner parked it to 0.08~m and 1.1$^\circ$.
 
 \subsection{RL Policy}
 
@@ -436,21 +555,23 @@ and HER relabelling. Gazebo itself runs at about 0.7$\times$ real time on the VM
 % =====================================================================
 \section{Conclusion and Future Work}\label{sec:conclusion}
 
-SignPark shows that reading parking signs with a small local VLM and detecting occupancy with lidar
-is reliable enough in simulation to drive parking decisions. Combined with a Hybrid-A* planner, the
-car parks all four maneuver types accurately and obeys the signs. A sign-blind system with the same
+SignPark shows that a single small local VLM can both read parking signs (23 of 24 real photographs)
+and understand typed parking requests. Together with lidar occupancy, this is reliable enough to
+drive parking decisions in simulation. Letting the model only parse the request, and leaving the
+rules to a deterministic chooser, is what makes the language interface safe: asked to pick spots
+itself, the same model chose illegal ones almost half the time. Combined with a Hybrid-A* planner,
+the car parks all four maneuver types accurately and obeys the signs. A sign-blind system with the same
 motion layer is correct only about half of the time, because it parks the wrong way or in forbidden
 spots. Our learned SAC+HER policy is precise over a short horizon but does not replace the planner
 from realistic aisle starts within a 1M-step CPU budget. Our main insight is that the standard
 Euclidean goal reward is fundamentally mismatched to non-holonomic maneuvers, and that a Reeds-Shepp
 distance reward is a principled, HER-compatible fix.
 
-\textbf{Future work.} (1)~E1 on real sign photographs, including the OCR comparison and lighting or
-angle variation. (2)~An obstacle-aware cost-to-go for the reward, e.g.\ a per-episode Hybrid-A*
+\textbf{Future work.} (1)~A larger real-sign set (more parallel and back-in signs), an OCR
+comparison, and the full in-lot run with the real-photo sign boards. (2)~An obstacle-aware cost-to-go for the reward, e.g.\ a per-episode Hybrid-A*
 distance field. (3)~Seeding the replay buffer with planner demonstrations, or residual RL on top of
 the planner, while keeping the deployed policy standalone. (4)~Terminal collisions with a calibrated
-penalty, and longer training. (5)~Natural-language spot selection (``park near the entrance, I need
-to back in''). (6)~Evaluation on a lot layout measured from satellite imagery, and on more scenario
+penalty, and longer training. (5)~Spoken instead of typed requests. (6)~Evaluation on a lot layout measured from satellite imagery, and on more scenario
 seeds.
 
 % =====================================================================
@@ -474,6 +595,9 @@ learning,'' in \emph{Proc.\ ICML}, 2009.
 \bibitem{raffin2021} A.~Raffin \emph{et al.}, ``Stable-Baselines3: Reliable reinforcement learning
 implementations,'' \emph{J.\ Machine Learning Research}, vol.~22, no.~268, 2021.
 \bibitem{bai2025} S.~Bai \emph{et al.}, ``Qwen2.5-VL technical report,'' arXiv:2502.13923, 2025.
+\bibitem{qwen2024} Qwen Team, ``Qwen2.5 technical report,'' arXiv:2412.15115, 2024.
+\bibitem{ahn2022} M.~Ahn \emph{et al.}, ``Do as I can, not as I say: Grounding language in robotic
+affordances,'' in \emph{Proc.\ Conf.\ Robot Learning (CoRL)}, 2022.
 \end{thebibliography}
 
 % =====================================================================

@@ -28,11 +28,13 @@ class SignResult:
     raw: str = ''
 
 
-def _to_png_b64(img: np.ndarray, min_width: int = 256) -> str:
+def _to_png_b64(img: np.ndarray, min_width: int = 256, max_side: int = 768) -> str:
     pil = Image.fromarray(img)
     if pil.width < min_width:  # small crops: upscale a bit so the model gets a sensible size
         s = min_width / pil.width
         pil = pil.resize((min_width, int(pil.height * s)), Image.BICUBIC)
+    if max(pil.size) > max_side:  # large photos: the vision encoder's cost grows with the pixel count
+        pil.thumbnail((max_side, max_side), Image.BICUBIC)
     buf = io.BytesIO()
     pil.save(buf, format='PNG')
     return base64.standard_b64encode(buf.getvalue()).decode('utf-8')
@@ -128,7 +130,7 @@ class OllamaClassifier:
 
     name = 'ollama'
 
-    def __init__(self, model: str = 'qwen2.5vl:3b', host: str = 'http://localhost:11434', timeout: float = 60.0):
+    def __init__(self, model: str = 'qwen2.5vl:3b', host: str = 'http://localhost:11434', timeout: float = 180.0):
         self.model, self.host, self.timeout = model, host.rstrip('/'), timeout
 
     def classify(self, img: np.ndarray) -> SignResult:

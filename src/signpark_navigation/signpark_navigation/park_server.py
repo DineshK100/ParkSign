@@ -68,6 +68,7 @@ class ParkServer(Node):
         p('align_step', 0.3)            # m per heading-fix move
         p('align_heading_deg', 1.5)     # heading fix stops below this error
         p('align_max_moves', 8)
+        p('reposition_lead', 8.0)       # m: the spot is this far ahead after a repositioning move
         self.csv_path = os.path.expanduser(p('results_csv', 'results/park_trials.csv').value)
         self.car = load_car()
         self.obs = ObstacleSet(obstacles(self.lot))
@@ -278,12 +279,26 @@ class ParkServer(Node):
             straight = np.stack([target.x + d * s * ux, target.y + d * s * uy, np.full_like(s, goal.yaw)], axis=1)
         seg_count = 0
         corrections = 0
+        first_target, first_straight = target, straight
         for attempt in range(self.max_replans + self.max_corrections * 3 + 1):
             path, msg = self.plan(target)
             if path is None and straight is not None and attempt == 0:
                 self.get_logger().info(f'staging pose unreachable ({msg}); planning straight to the goal')
                 straight, target = None, goal
                 path, msg = self.plan(target)
+            if path is None and attempt == 0:
+                # e.g. right after the scan drive: the car is at the far end of the aisle, facing away,
+                # and one search (turn around + drive back + maneuver) exceeds the planner's budget.
+                # Drive straight along the aisle until the spot is a little ahead, then plan again.
+                moved, rmsg = self.reposition(gh, goal, account)
+                if moved:
+                    target, straight = first_target, first_straight
+                    path, msg = self.plan(target)
+                    if path is None and straight is not None:
+                        straight, target = None, goal
+                        path, msg = self.plan(target)
+                elif rmsg:
+                    self.get_logger().info(f'reposition not possible: {rmsg}')
             if path is None:
                 if corrections:  # a correction could not be planned: keep what we have
                     break
@@ -340,6 +355,36 @@ class ParkServer(Node):
             gh.publish_feedback(fb)
             time.sleep(0.05)
         self.stop(self.cfg.stop_time)
+        return True, ''
+
+    def reposition(self, gh, goal, account):
+        """Fallback when no path is found from the current pose: drive straight along the car's
+        heading (forwards or in reverse) until the spot is `reposition_lead` m ahead, the start
+        situation every parking trial begins from, so the planner gets a short search.
+        Collision-checked first; driven in chunks so no segment hits the follower's timeout."""
+        lead = self.get_parameter('reposition_lead').value
+        x, y, yaw, _ = self.odom
+        c, s = math.cos(yaw), math.sin(yaw)
+        d = (goal.x - x) * c + (goal.y - y) * s - lead      # >0: drive forwards, <0: back up
+        if abs(d) < 1.0:
+            return False, f'already {lead:.0f} m before the spot'
+        direction = 1 if d > 0 else -1
+        if not self._move_is_free(direction, 0.0, abs(d)):
+            return False, f'a straight {"forward" if direction > 0 else "reverse"} move of {abs(d):.1f} m is blocked'
+        self.get_logger().info(f'repositioning: {"forward" if direction > 0 else "reverse"} {abs(d):.1f} m '
+                               f'along the aisle, then replanning')
+        fb = Park.Feedback()
+        chunk = 8.0
+        done = 0.0
+        while done < abs(d) - 0.05:
+            x, y, _, _ = self.odom
+            step = min(chunk, abs(d) - done)
+            ss = np.arange(0.1, step + 1e-6, 0.1)
+            pts = np.stack([x + direction * ss * c, y + direction * ss * s, np.full_like(ss, yaw)], axis=1)
+            ok, msg = self.follow(gh, pts, direction, -1, goal, account, fb)
+            if not ok:
+                return False, msg
+            done += step
         return True, ''
 
     def _along(self, goal):

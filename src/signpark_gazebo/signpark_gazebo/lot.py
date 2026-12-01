@@ -122,14 +122,19 @@ def make_scenario(lot: Lot, seed: int, signs_dir: str | None = None,
                   force: dict | None = None) -> Lot:
     """Randomize sign classes, sign photos and occupancy. `force` = {spot_id: class}."""
     rng = random.Random(seed)
+    img_rng = random.Random(seed + 104729)   # sign images have their own stream (see below)
     images = find_sign_images(signs_dir)
     for s in lot.spots:
         classes, weights = zip(*s.allowed_classes.items())
         s.sign_class = rng.choices(classes, weights=weights)[0]
         if force and s.id in force:
             s.sign_class = force[s.id]
+        # The image used to be drawn from `rng` out of 3 placeholders per class. Keep consuming the
+        # main stream exactly as then, so a seed gives the same signs and occupancy no matter how
+        # many sign images exist (all recorded results use these scenarios).
+        rng.randrange(3)
         pool = images.get(s.sign_class) or []
-        s.sign_image = rng.choice(pool) if pool else ''
+        s.sign_image = pool[img_rng.randrange(len(pool))] if pool else ''
         s.occupied = rng.random() < lot.occupancy_prob
     # always keep at least one legal free spot of each geometry
     for geom in ('perpendicular', 'parallel', 'angled'):

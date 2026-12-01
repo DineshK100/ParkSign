@@ -376,3 +376,21 @@ def test_lidar_spot_occupancy_matches_scenario():
                 om.update(lot.spots, ox, oy, beams, np.where(r >= 25.0, np.inf, r))
         for s in lot.spots:
             assert om.state(s.id) == ('occupied' if s.occupied else 'free'), (seed, s.id)
+
+
+def test_scenarios_do_not_depend_on_sign_images():
+    """Adding sign photos must not change a seed's signs or occupancy (all recorded results
+    E2/E3/E4 and the RL comparison use seeds 1-3 as generated with 3 placeholders per class)."""
+    from signpark_gazebo.lot import load_layout, make_scenario
+    expected = {
+        1: 'P01:headX P02:back P03:headX P04:head P05:back P06:head P07:headX P08:headX P09:no_pX '
+           'P10:back L01:para L02:paraX L03:para A01:angl A02:angl A03:no_p A04:no_p A05:no_p',
+        2: 'P01:no_pX P02:head P03:backX P04:head P05:head P06:no_p P07:back P08:no_p P09:no_p '
+           'P10:no_p L01:paraX L02:para L03:no_p A01:no_p A02:angl A03:anglX A04:angl A05:angl',
+        3: 'P01:headX P02:no_p P03:head P04:backX P05:no_p P06:back P07:headX P08:no_p P09:backX '
+           'P10:no_p L01:para L02:para L03:no_p A01:angl A02:angl A03:angl A04:angl A05:no_p',
+    }
+    for seed, want in expected.items():
+        lot = make_scenario(load_layout(), seed)
+        got = ' '.join(f"{s.id}:{s.sign_class[:4]}{'X' if s.occupied else ''}" for s in lot.spots)
+        assert got == want, seed

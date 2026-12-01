@@ -61,6 +61,9 @@ def main():
         ap.error('no labeled images found (real photos go in signs/<class>/; use --include-synthetic to test with placeholders)')
     print(f'{len(items)} images')
     rows = []
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    fh = open(args.out, 'w', newline='')   # written row by row, so an interrupted run keeps its results
+    w = None
     for b in args.backends:
         clf = make_classifier(b, **({'model': args.model} if args.model and b in ('ollama', 'claude') else {}))
         for f, truth in items:
@@ -68,13 +71,14 @@ def main():
             r = clf.classify(img, truth) if b == 'ground_truth' else clf.classify(img)
             rows.append(dict(backend=b, file=f, truth=truth, pred=r.sign_class, text=r.text_read,
                              confidence=r.confidence, latency_s=round(r.latency_s, 3)))
-            print(f'  [{b}] {"OK " if r.sign_class == truth else "ERR"} {os.path.basename(f)}: {r.sign_class} (truth {truth})')
-
-    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-    with open(args.out, 'w', newline='') as fh:
-        w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
-        w.writeheader()
-        w.writerows(rows)
+            if w is None:
+                w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+                w.writeheader()
+            w.writerow(rows[-1])
+            fh.flush()
+            print(f'  [{b}] {"OK " if r.sign_class == truth else "ERR"} {os.path.basename(f)}: {r.sign_class} '
+                  f'(truth {truth}) {r.latency_s:.0f}s  "{r.text_read[:50]}"', flush=True)
+    fh.close()
 
     for b in args.backends:
         rb = [r for r in rows if r['backend'] == b]
