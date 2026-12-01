@@ -200,7 +200,7 @@ def _ollama(host, model, messages, fmt, timeout, temperature=0.0, keep_alive='30
 class LLMParser:
     name = 'llm'
 
-    def __init__(self, model='qwen2.5vl:3b', host='http://localhost:11434', timeout=120.0, keep_alive='30m'):
+    def __init__(self, model='qwen2.5vl:3b', host='http://localhost:11434', timeout=300.0, keep_alive='30m'):
         """keep_alive: how long Ollama keeps the model loaded after an answer (Ollama's format)."""
         self.model, self.host, self.timeout, self.keep_alive = model, host, timeout, keep_alive
         self.last_latency = 0.0

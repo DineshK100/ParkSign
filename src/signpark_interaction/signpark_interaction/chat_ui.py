@@ -5,7 +5,7 @@ into a structured request, a legal spot is chosen from the live lot map, and the
     ros2 run signpark_interaction chat --ros-args -p parser:=keywords     # no LLM
 
 Needs the simulator, navigation and lot_map running (README section 3) and `ollama serve`.
-Params: model, host, parser (llm|keywords), default_method (planner|rl|rl_handoff),
+Params: model, host, parser (llm|keywords), default_method (planner|rl|rl_handoff), timeout (s, 300),
         keep_alive (Ollama; '30m' default). On a machine with < 12 GB of RAM and no GPU, unload the model
         once after the sign-reading scan (`ollama stop qwen2.5vl:3b`): reading images grows it to ~5 GB
         and Gazebo then swaps until driving times out; reloaded for text only it stays ~3 GB.
@@ -38,7 +38,10 @@ class ChatNode(Node):
         kind = p('parser', 'llm').value
         self.default_method = p('default_method', 'planner').value
         keep = p('keep_alive', '30m').value
-        self.parser = KeywordParser() if kind == 'keywords' else LLMParser(self.model, host, keep_alive=keep)
+        # s per request; a CPU-only machine shared with the Gazebo window can need 1-2 min
+        timeout = float(p('timeout', 300.0).value)
+        self.parser = (KeywordParser() if kind == 'keywords'
+                       else LLMParser(self.model, host, timeout=timeout, keep_alive=keep))
         self.ui = ui_queue
         self.lot = None
         self.car_xy = None
