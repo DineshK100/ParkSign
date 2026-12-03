@@ -1,8 +1,8 @@
-"""End-to-end demo test: typed requests -> VLM-read signs + lidar lot map -> park (planner and RL).
+"""Full demo test: typed requests, signs read by the VLM, lidar occupancy, then parking with the
+planner and the RL hand-off.
 
-Drives the same ChatNode the chat window uses (no window), step by step, and writes a transcript.
-Started by scripts/demo_e2e.sh, which launches the simulator, navigation, lot_map (signs from the VLM),
-the sign reader and rl_node first.
+It drives the same node the chat window uses (just without the window) and writes a transcript.
+scripts/demo_e2e.sh starts everything else first.
 
     python3 scripts/demo_e2e.py --seed 1 --out results/demo_e2e
 """
@@ -71,8 +71,7 @@ class Demo:
                         '--reptype', 'gz.msgs.Boolean', '--timeout', '3000', '--req',
                         f'name: "signpark_car", position: {{x: {pose[0]}, y: {pose[1]}, z: 0.05}}, '
                         f'orientation: {{w: 1}}'], capture_output=True)
-        # like run_trials: wait until odometry shows the car at the pose and at rest, so the next goal
-        # does not start from a stale pose (Gazebo runs below real time here)
+        # wait until odometry shows the car there and standing still, like run_trials does
         t = time.time()
         while time.time() - t < 30:
             xy = self.node.car_xy
@@ -88,7 +87,7 @@ class Demo:
         t = time.time()
         self.node.on_command(text)
         msgs = self.drain(1.0)
-        if any('Parking with' in m for m in msgs):   # a goal was sent; it is accepted asynchronously
+        if any('Parking with' in m for m in msgs):   # a goal went out
             while self.node.goal_handle is None and time.time() - t < 20:
                 msgs += self.drain(0.5)
             if stop_after is not None:
@@ -107,15 +106,14 @@ class Demo:
         return msgs
 
     def scan(self, drive=True, idle_limit=300.0):
-        """Scan drive, then wait for the sign readings: until all are read, or no new reading for
-        `idle_limit` s (a sign the reader could not classify stays unread; it only retries while the
-        board is in view)."""
+        """Drive the aisle, then wait for the sign readings. Stops waiting once nothing new has come in
+        for `idle_limit` s, since a sign the reader couldn't make out just stays unread."""
         if drive:
             self.log('  scan drive down the aisle (sign reader + lidar)...')
             subprocess.run(['ros2', 'run', 'signpark_navigation', 'scan_route'], capture_output=True, timeout=400)
             self.log('  scan drive done; waiting for the sign readings')
         t, last, t_change = time.time(), -1, time.time()
-        while time.time() - t < 3600:      # ~70-110 s per sign on this CPU while Gazebo runs
+        while time.time() - t < 3600:      # can take 1-2 min per sign on a CPU
             lot = self.node.lot
             if lot is not None:
                 read = [s for s in lot.spots if s.sign_class != 'unknown']
@@ -136,10 +134,9 @@ class Demo:
         self.sign_summary = (len(ok), bad, occ_ok)
 
     def free_model_memory(self, mode='auto'):
-        """After the sign reading, on a low-memory machine: stop the sign reader and ask Ollama (its API,
-        same as `ollama stop`; works for any install) to unload the VL model. Reading images grows it to
-        ~5 GB; on an 8 GB machine Gazebo then swaps until every maneuver times out. The next typed
-        request reloads it for text only (~3 GB). mode: auto (only below 12 GB of RAM) | on | off."""
+        """On a machine with little memory, unload the model once the signs are read. Reading images
+        makes it grow to about 5 GB, which on 8 GB pushes Gazebo into swap. The next request reloads
+        it at about 3 GB. mode: auto (only below 12 GB of RAM), on or off."""
         total_gb = 0.0
         try:
             with open('/proc/meminfo') as f:

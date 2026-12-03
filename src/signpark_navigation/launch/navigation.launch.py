@@ -1,4 +1,4 @@
-"""Nav2 map server + Smac Hybrid-A* planner + SignPark park server.
+"""Nav2 map server, the Smac Hybrid-A* planner and our park server.
 
     ros2 launch signpark_navigation navigation.launch.py seed:=1
 """
@@ -24,7 +24,7 @@ def _setup(context):
     with open(os.path.join(share, 'config', 'nav2_params.yaml')) as f:
         params = f.read()
     params = params.replace('__FOOTPRINT__', car.footprint_str(padding=0.1))
-    # +0.2 m margin so the tracker has some steering left for feedback at full lock
+    # plan with a slightly wider turn so the tracker has some steering left to correct with
     params = params.replace('__MIN_RADIUS__', f'{car.min_turning_radius + 0.2:.2f}')
     tmp = tempfile.NamedTemporaryFile('w', suffix='_nav2.yaml', delete=False)
     tmp.write(params)

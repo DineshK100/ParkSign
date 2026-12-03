@@ -1,4 +1,4 @@
-"""Chooser + keyword parser checks (no ROS, no LLM)."""
+"""Tests for the spot chooser and the keyword parser (no ROS, no model needed)."""
 from signpark_interaction.commands import (KeywordParser, Request, SpotView, _request_from, choose,
                                            normalise_spot_id)
 

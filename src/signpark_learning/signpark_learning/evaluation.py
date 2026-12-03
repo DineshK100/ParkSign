@@ -1,24 +1,23 @@
-"""Roll out a policy in the 2D env and summarize it (used by train.py and evaluate.py)."""
+"""Run a policy in the 2D env and summarise how it did (used by train.py and evaluate.py)."""
 from __future__ import annotations
 
 import numpy as np
 
 from signpark_learning.env import MAX_LEVEL, ParkingEnv
 
-# what to evaluate: (geometry, sign class)
+# (geometry, sign class) cases to test
 CASES = [('perpendicular', 'head_in'), ('perpendicular', 'back_in'), ('parallel', 'parallel'), ('angled', 'angled')]
 
 
 def load_policy(path):
-    """Load a trained SAC (+HER) model for inference. SB3 needs an env to rebuild a HER replay
-    buffer, so a throw-away ParkingEnv is passed; the buffer itself is not loaded (not saved)."""
+    """Load a trained model. SB3 wants an env to rebuild the HER buffer, so we hand it a dummy one."""
     from stable_baselines3 import SAC
     from stable_baselines3.common.vec_env import DummyVecEnv
     return SAC.load(path, env=DummyVecEnv([lambda: ParkingEnv(seed=0)]), device='cpu')
 
 
 def run_episode(policy, env: ParkingEnv, options=None, deterministic=True, record=False):
-    """policy: SB3 model (anything with .predict) or a callable obs -> action."""
+    """policy: an SB3 model (anything with .predict) or a plain function obs -> action."""
     obs, _ = env.reset(options=options)
     traj = [(env.sim.state.x, env.sim.state.y, env.sim.state.yaw)] if record else None
     while True:
@@ -38,8 +37,8 @@ def run_episode(policy, env: ParkingEnv, options=None, deterministic=True, recor
 
 
 def evaluate(policy, n_per_case=20, level=MAX_LEVEL, seed=12345, cases=CASES, env_kwargs=None, record=False):
-    """Deterministic rollouts on fixed seeds (comparable between checkpoints).
-    Collisions end the episode and count as failures, like in Gazebo."""
+    """Deterministic runs on fixed seeds, so checkpoints can be compared. A collision ends the
+    episode and counts as a failure, as it would in Gazebo."""
     kw = dict(env_kwargs or {})
     kw.setdefault('terminate_on_collision', True)
     env = ParkingEnv(level=level, seed=seed, **kw)

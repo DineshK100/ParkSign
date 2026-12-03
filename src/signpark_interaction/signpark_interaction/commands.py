@@ -1,13 +1,12 @@
-"""Typed parking commands -> a spot (pure Python; used by the chat UI, the CLI and E4, tested without ROS).
+"""Turn a typed request into a parking spot. Plain Python, no ROS.
 
-Two stages, so that the language model never has to do the geometry:
-  1. parse:  free text -> a structured Request (what the driver wants), by
-             LLMParser      a local Ollama model with a JSON-schema constrained answer, or
-             KeywordParser  a regex baseline (no model)
-  2. choose: Request + the lot map -> one legal spot (deterministic): parkable sign, not occupied,
-             the requested maneuver, ranked by the requested distance criterion.
-DirectLLMChooser is the end-to-end alternative (the model sees the spot table and names the spot);
-it is only used as a comparison in E4.
+This happens in two steps so the language model never has to reason about the lot:
+  1. parse   the text becomes a Request (what the driver asked for), either with LLMParser (a
+             local Ollama model) or KeywordParser (regexes, the baseline)
+  2. choose  normal code picks a legal spot from the lot map: the sign allows parking, the spot is
+             free, the maneuver matches, and the closest one by the requested measure wins
+
+DirectLLMChooser lets the model pick the spot by itself. It's only there for comparison (E4).
 """
 from __future__ import annotations
 
@@ -26,7 +25,7 @@ NICE = {'head_in': 'head-in', 'back_in': 'back-in', 'parallel': 'parallel', 'ang
 
 @dataclass
 class SpotView:
-    """What the chooser needs to know about one spot (from LotState or a scenario file)."""
+    """The bits of a spot the chooser cares about."""
     id: str
     geometry: str               # perpendicular | parallel | angled
     sign_class: str             # head_in | back_in | parallel | angled | no_parking | unknown
@@ -40,11 +39,11 @@ class SpotView:
 @dataclass
 class Request:
     action: str = 'park'        # park | list | stop | unknown
-    spot_id: str | None = None  # an explicit spot ("P05")
+    spot_id: str | None = None  # a named spot, e.g. "P05"
     maneuver: str = 'any'       # head_in | back_in | parallel | angled | any
     near: str = 'any'           # entrance | car | far_from_entrance | any
     method: str = 'default'     # planner | rl | rl_handoff | default
-    avoid: list = field(default_factory=list)   # spot ids the driver ruled out
+    avoid: list = field(default_factory=list)   # spots the driver said no to
 
     def key(self):
         return (self.action, self.spot_id, self.maneuver, self.near, self.method, tuple(sorted(self.avoid)))
@@ -59,8 +58,8 @@ class Choice:
 
 # ---------------------------------------------------------------------------------------------- choose
 def legal_spots(spots):
-    """Spots the car may park in: a read, parkable sign, seen by the lidar and not occupied.
-    A spot the lidar has not seen yet is never assumed free (drive the aisle first)."""
+    """Spots we're allowed to use: the sign was read and allows parking, and the lidar has seen the
+    spot and found it empty. A spot nobody has looked at yet is never treated as free."""
     return [s for s in spots if s.sign_class in MANEUVERS and s.occupancy_known and not s.occupied]
 
 
@@ -218,7 +217,7 @@ class LLMParser:
             self.last_raw = _ollama(self.host, self.model, self.messages(text), SCHEMA, self.timeout,
                                     keep_alive=self.keep_alive)
             d = json.loads(self.last_raw)
-        except Exception as e:     # network / JSON errors -> unknown, never a guessed spot
+        except Exception as e:     # if anything goes wrong, say we didn't understand
             self.last_raw = f'error: {e}'
             d = {}
         self.last_latency = time.time() - t0
@@ -226,7 +225,7 @@ class LLMParser:
 
 
 class KeywordParser:
-    """Regex baseline: what a hand-written command grammar gets without a language model."""
+    """Regex baseline, to see what a hand-written grammar manages without a model."""
     name = 'keywords'
     last_latency = 0.0
 
@@ -270,7 +269,7 @@ class KeywordParser:
 
 
 class DirectLLMChooser:
-    """End-to-end baseline for E4: the model sees the spot table and names the spot itself."""
+    """For comparison only: the model gets the whole spot table and names the spot itself."""
     name = 'llm_direct'
 
     def __init__(self, model='qwen2.5vl:3b', host='http://localhost:11434', timeout=120.0):
@@ -301,7 +300,7 @@ class DirectLLMChooser:
 
 
 def spots_from_scenario(lot) -> list:
-    """SpotViews from a signpark_gazebo Lot (ground-truth signs and occupancy)."""
+    """SpotViews from a scenario file (true signs and occupancy)."""
     return [SpotView(s.id, s.geometry, s.sign_class, bool(s.occupied), True, s.cx, s.cy,
                      float(lot.dist_to_entrance(s))) for s in lot.spots]
 

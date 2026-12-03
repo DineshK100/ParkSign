@@ -1,9 +1,7 @@
-"""Pure-pursuit path tracker that handles reversing (Reeds-Shepp paths with cusps).
+"""Pure-pursuit path follower that can also drive in reverse.
 
-The path is split into segments wherever the driving direction changes. Each segment is
-tracked with pure pursuit (same curvature law forwards and backwards for a rear-axle
-reference point); the car stops at every cusp before switching direction.
-ROS-free, so it is reused by the scan route and unit-testable.
+The path is cut wherever the driving direction changes, each piece is followed with pure pursuit,
+and the car stops briefly before changing direction. No ROS in here.
 """
 import math
 from dataclasses import dataclass
@@ -19,16 +17,15 @@ class TrackerConfig:
     v_max_reverse: float = 0.7
     v_min: float = 0.25
     slow_dist: float = 2.0        # start slowing this far from a segment end
-    end_tol: float = 0.12         # segment end reached
+    end_tol: float = 0.12         # close enough to the segment end
     stop_time: float = 0.8        # s to stand still at a cusp
-    heading_zone: float = 2.5     # m before a segment end where heading feedback fades in (pure pursuit)
+    heading_zone: float = 2.5     # m before the end where we start steering on heading too
     heading_gain: float = 1.0
-    # 'auto': pure pursuit on long segments (robust, looks ahead), feedback on short ones (precise);
-    # or force 'feedback' (curvature feedforward + error feedback) / 'pure_pursuit'
+    # 'auto' uses pure pursuit on long segments and the feedback law on short ones
     mode: str = 'auto'
     auto_switch_len: float = 5.0
-    k_lat: float = 1.5            # feedback mode: lateral error -> desired heading offset
-    k_head: float = 2.0           # feedback mode: heading error -> steering
+    k_lat: float = 1.5            # feedback gains: lateral error, heading error
+    k_head: float = 2.0
 
 
 def _raw_segments(path):
@@ -45,8 +42,8 @@ def _raw_segments(path):
 
 
 def split_segments(path: np.ndarray, min_len: float = 0.4):
-    """path: (N,3) x, y, yaw. Returns list of (points (M,3), direction +1/-1).
-    Segments shorter than min_len (smoother artifacts) are dropped and their neighbours joined."""
+    """Split an (N, 3) path into [(points, direction)] at each change of direction. Tiny pieces
+    left over by the smoother are merged into their neighbours."""
     if len(path) < 2:
         return []
     segs = _raw_segments(path)
@@ -74,7 +71,7 @@ class SegmentFollower:
     def __init__(self, pts: np.ndarray, direction: int, car, cfg: TrackerConfig):
         self.dir = direction
         self.car, self.cfg = car, cfg
-        # extend past the end along the final heading so pure pursuit aligns the car at the end
+        # extend the path a little so the car still has something to aim at near the end
         end = pts[-1]
         ext = [end[:2] + direction * k * np.array([math.cos(end[2]), math.sin(end[2])])
                for k in np.arange(0.2, cfg.lookahead + 0.2, 0.2)]
@@ -88,7 +85,7 @@ class SegmentFollower:
             self.mode = 'pure_pursuit' if path_length(pts) > cfg.auto_switch_len else 'feedback'
 
     def remaining(self, x, y):
-        """Signed distance to the end along the end heading (positive = not reached yet)."""
+        """How far the end still is, along the final heading (negative once we're past it)."""
         ex, ey, eyaw = self.end
         return self.dir * ((ex - x) * math.cos(eyaw) + (ey - y) * math.sin(eyaw))
 
@@ -98,7 +95,7 @@ class SegmentFollower:
         rem = self.remaining(x, y)
         if rem < cfg.end_tol and self.idx >= self.n_real - 5:
             return 0.0, 0.0, True
-        # closest point (search forward only)
+        # closest point, only looking forward
         win = self.pts[self.idx:min(self.idx + 60, len(self.pts))]
         self.idx += int(np.argmin(np.linalg.norm(win - [x, y], axis=1)))
         if self.mode == 'feedback':
@@ -117,8 +114,7 @@ class SegmentFollower:
         L2 = max(lx * lx + ly * ly, 1e-6)
         kappa = 2.0 * ly / L2
         steer = math.atan(self.car.wheelbase * kappa)
-        # Near the end of a segment also steer on heading error, so the car arrives aligned
-        # (pure pursuit alone leaves ~10 deg on short final approaches).
+        # Near the end, steer on heading error as well. Pure pursuit alone arrives up to ~10 deg off.
         w = 1.0 - min(1.0, max(0.0, rem) / cfg.heading_zone)
         if w > 0:
             e = (self.yaws[min(self.idx + 2, len(self.yaws) - 1)] - yaw + math.pi) % (2 * math.pi) - math.pi
@@ -130,7 +126,7 @@ class SegmentFollower:
 
 
     def _curvature(self, i):
-        """Signed path curvature d(yaw)/d(s) with s measured along the vehicle heading."""
+        """Signed curvature of the path, measured along the direction the car is driving."""
         n = len(self.yaws)
         a, b = max(0, i - 2), min(n - 1, i + 2)
         if b <= a:
@@ -145,7 +141,7 @@ class SegmentFollower:
         i = min(self.idx, len(self.pts) - 2)
         px, py = self.pts[i]
         pyaw = self.yaws[i]
-        # signed lateral error: car to the left of the path is positive
+        # positive when the car is left of the path
         e = -math.sin(pyaw) * (x - px) + math.cos(pyaw) * (y - py)
         psi_des = pyaw - self.dir * math.atan(self.cfg.k_lat * e)
         err = (psi_des - yaw + math.pi) % (2 * math.pi) - math.pi
@@ -155,7 +151,7 @@ class SegmentFollower:
 
 
 def to_twist(v, steer, wheelbase):
-    """(speed, steering angle) -> (linear.x, angular.z) for the Ackermann plugin."""
+    """Convert (speed, steering angle) to the Twist the Ackermann plugin expects."""
     return v, v * math.tan(steer) / wheelbase
 
 

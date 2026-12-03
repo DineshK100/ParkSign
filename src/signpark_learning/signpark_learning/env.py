@@ -1,46 +1,23 @@
-"""Goal-conditioned Gymnasium parking environment (SAC + HER).
+"""Goal-conditioned parking environment for SAC + HER.
 
-Design follows highway-env's ParkingEnv (dict observation with achieved/desired goal, reward =
--(weighted p-norm distance to the goal), HER-compatible compute_reward), but runs on the SignPark
-lot geometry and car (see sim.py).
+Same layout as highway-env's ParkingEnv (dict observation with achieved/desired goal and a
+HER-friendly compute_reward), but on our lot and car (see sim.py). Everything is in the target
+spot's frame:
+  observation    [v / v_max, steer / max_steer, 36 lidar sectors / ray_max]
+  achieved_goal  [x / 10, y / 10, cos yaw, sin yaw] of the car
+  desired_goal   the same for the goal pose (flipped for back-in)
+  action         [acceleration, steering], both in [-1, 1]
 
-Observation (all in the target spot's frame):
-  observation   [v / v_max, steer / max_steer, 36 lidar sectors / ray_max]
-  achieved_goal [x / 10, y / 10, cos yaw, sin yaw]   car base_link pose
-  desired_goal  [x / 10, y / 10, cos yaw, sin yaw]   goal pose from the sign (back-in = flipped)
-Action: [acceleration, steering angle] in [-1, 1].
+Curriculum: levels 0-2 start the car backed out of the spot along the way in, a bit further each
+level; level 3 starts it anywhere in the aisle. 30% of episodes replay a lower level.
 
-Curriculum levels (start pose distribution):
-  0-2  backed out of the goal along the way in, growing distance / offset / heading error
-       (perpendicular + angled: out towards the aisle; parallel: out sideways into the aisle)
-  3    in the aisle near the spot, where the planner hands over in deployment
-At level k, 30% of the episodes are drawn from the lower levels so nothing is forgotten.
-
-Why "backed out" and not "anywhere around the goal": a car cannot move sideways, so a start
-*inside* the spot with a lateral offset needs a pull-out-and-re-enter maneuver. In the first
-run (her_v1) ~1/3 of such level-0 starts ended as near misses (0.22-0.30 m lateral) with the
-car shuffling back and forth, and success plateaued at ~65%. From outside the spot the lateral
-error is corrected on the way in, like a driver (and like the planner hand-over) does.
-
-Reward (reward_mode='rs', default), per step:
-    -rs_scale * d_RS^rs_power  - collision_penalty * collision - gear_change_penalty * gear change
-    + success_reward on the success step (which ends the episode)
-d_RS is the Reeds-Shepp distance (reeds_shepp.py: shortest forward/reverse path at the car's minimum
-turning radius, no obstacles) from the car to the edge of the success tolerance around the goal.
-
-Why not highway-env's reward (reward_mode='highway': -weighted p-norm pose distance + success bonus,
-used for her_v1-v3): a car cannot move sideways, and for back-in, parallel and near-miss corrections
-the right path first moves *away* from the goal in Euclidean terms. Under that reward sitting next to
-the goal was the optimal policy (a near miss 0.3 m off costs ~-9 forever, the 60-step pull-out and
-re-enter ~-17): perpendicular plateaued at ~67% at level 2, and from aisle starts only angled spots
-(where the car drives straight in) were learned. her_v5 added a time cost and a 5x success/collision
-weight to the same Euclidean distance on a pre-trained model: the policy froze. Along the optimal
-Reeds-Shepp path d_RS shrinks by exactly the distance driven, so the reward has no such trap
-(obstacles aside), and stopping anywhere but the goal always costs rs_scale * d_RS^rs_power per step.
-rs_power = 0.5 (like highway-env's p = 0.5) keeps the last decimetres worth driving: her_v6 used
--0.1 * d_RS and stalled at level 1 with near misses (0.3-0.6 m along the spot, rocking back and forth)
-because 0.3 m short of the goal cost only ~0.03 per step. Any increasing function of d_RS keeps the
-no-trap property (it still decreases along the optimal path).
+Reward ('rs'): -rs_scale * d_RS^rs_power per step, where d_RS is the Reeds-Shepp distance (shortest
+forward/reverse path at the car's turning radius) to the goal's tolerance box, minus collision and
+gear-change penalties, plus a bonus on success. We moved away from highway-env's Euclidean reward
+('highway') because a car can't move sideways: next to the goal, the right move often increases
+the straight-line distance first, so stopping short ended up being the best policy. The Reeds-Shepp
+distance drops by exactly the distance driven along the best path, so that trap is gone. The square
+root keeps the last few centimetres worth driving. docs/report_rl.md has the full story.
 """
 from __future__ import annotations
 
@@ -54,36 +31,30 @@ from signpark_learning.reeds_shepp import rs_length_unit, rs_length_unit_scalar
 from signpark_learning.sim import (CarState, ParkingSim, SimConfig, build_observation, from_spot_frame)
 from signpark_navigation.maneuver import wrap
 
-# Start = goal backed out along the way in (spot frame), per level:
-#   perpendicular / angled: (distance out towards the aisle (min, max) m, lateral +- m, heading +- deg)
-#   parallel:               (sideways out into the aisle (min, max) m, along the curb +- m, heading +- deg)
+# Start poses for levels 0-2, backed out of the spot: (distance out (min, max) m, lateral +- m,
+# heading +- deg)
 APPROACH_LEVELS = {
     'perpendicular': [((1.0, 2.0), 0.1, 5.0), ((1.5, 3.5), 0.35, 15.0), ((3.0, 5.0), 0.8, 45.0)],
     'angled': [((1.0, 2.0), 0.1, 5.0), ((1.5, 3.5), 0.35, 15.0), ((3.0, 5.0), 0.8, 45.0)],
 }
-# Parallel: start part-way along a simulated *exit* path (optional straight reverse b, forward with the
-# wheels turned towards the aisle for an arc a, counter-steer for a, straight e). Reversed in time this
-# is the classic parallel-park maneuver, so every start is solvable. Per level: range of path length (m)
-# from the goal to the start. (her_v2 first tried sideways offsets of 0.3-0.8 m next to the goal: the car
-# sat alongside the spot and never learned the S-maneuver that a small sideways shift needs.)
+# Parallel spots start somewhere along a simulated exit path instead. Driven backwards, that path is
+# a normal parallel-parking maneuver, so every start can be solved. Per level: how far along it (m).
 PARALLEL_EXIT_LEVELS = [(0.5, 2.0), (2.0, 4.5), (4.5, 9.0)]
-PARALLEL_NOISE = (0.05, 2.0)   # m lateral, deg heading added to the start pose
+PARALLEL_NOISE = (0.05, 2.0)   # lateral (m), heading (deg)
 AISLE_LEVEL = 3
 MAX_LEVEL = 3
 
-# Aisle start window relative to the spot entry (map frame; the lot's traffic drives +x).
+# Level 3: x range relative to the spot entry, y range, heading +- deg (traffic drives along +x)
 AISLE_WINDOW = {
-    # x range relative to the entry point, y range (absolute), yaw +- deg around +x
     'perpendicular': ((-9.0, 3.0), (-1.5, 1.5), 15.0),
     'angled': ((-9.0, 3.0), (-1.5, 1.5), 15.0),
     'parallel': ((-6.0, 7.0), (-2.0, 1.0), 10.0),
 }
 
 
-# per reward mode: default (collision_penalty, success_reward, gear_change_penalty)
+# (collision_penalty, success_reward, gear_change_penalty) per reward mode
 REWARD_DEFAULTS = {'rs': (1.0, 2.0, 0.1), 'highway': (2.0, 1.0, 0.15)}
-# d_RS is measured to the edge of this box around the goal (goal frame): longitudinal, lateral (m),
-# heading (deg). Inside SimConfig's success tolerance (0.2 m radial, 4 deg) with some margin.
+# Tolerance box for d_RS: along (m), across (m), heading (deg). A bit tighter than the success check.
 RS_TOL = (0.12, 0.12, 3.0)
 
 
@@ -119,7 +90,7 @@ class ParkingEnv(gym.Env):
         self.lower_level_frac = lower_level_frac
         n_obs = 2 + self.cfg.n_rays
         obs_low = np.array([-1.0, -1.0] + [0.0] * self.cfg.n_rays, dtype=np.float32)
-        goal_high = np.array([10.0, 10.0, 1.0, 1.0], dtype=np.float32)   # +-100 m: whole lot
+        goal_high = np.array([10.0, 10.0, 1.0, 1.0], dtype=np.float32)   # +-100 m covers the lot
         self.observation_space = spaces.Dict({
             'observation': spaces.Box(obs_low, np.ones(n_obs, np.float32), dtype=np.float32),
             'achieved_goal': spaces.Box(-goal_high, goal_high, dtype=np.float32),
@@ -149,7 +120,7 @@ class ParkingEnv(gym.Env):
         elif level < AISLE_LEVEL:
             (d0, d1), r2, ry = APPROACH_LEVELS[spot.geometry][level]
             gx, gy, gyaw = self.sim.goal_spot()
-            # spot frame -x points out of the spot to the aisle
+            # -x in the spot frame points out towards the aisle
             xs, ys = gx - rng.uniform(d0, d1), gy + rng.uniform(-r2, r2)
             yaws = gyaw + math.radians(rng.uniform(-ry, ry))
             x, y, yaw = from_spot_frame(spot, xs, ys, yaws)
@@ -168,16 +139,16 @@ class ParkingEnv(gym.Env):
         g = ep.goal
         if math.hypot(x - g[0], y - g[1]) <= 1.5 * self.cfg.pos_tol and \
                 abs(math.degrees(wrap(yaw - g[2]))) <= 1.5 * self.cfg.yaw_tol_deg:
-            return None   # already parked: a free success teaches nothing
+            return None   # already parked, nothing to learn
         return CarState(x, y, yaw, 0.0, 0.0)
 
     def _parallel_exit_start(self, ep, s_min, s_max, ds=0.05):
-        """Pose at path length s in [s_min, s_max] along a random collision-free exit path from the goal."""
+        """Random point along a random exit path out of a parallel spot, or None if it hits something."""
         rng, car = self.sim.rng, self.car
-        k = rng.uniform(0.75, 1.0) * car.max_steer          # steering used (aisle side = left = +)
-        b = rng.uniform(0.0, 1.0)                            # straight reverse first (uses the rear slack)
-        a = rng.uniform(1.8, 3.2)                            # arc length of each of the two turns
-        e = rng.uniform(0.0, 3.0)                            # straight forward at the end
+        k = rng.uniform(0.75, 1.0) * car.max_steer          # left = towards the aisle
+        b = rng.uniform(0.0, 1.0)                            # back up a little first
+        a = rng.uniform(1.8, 3.2)                            # length of each of the two arcs
+        e = rng.uniform(0.0, 3.0)                            # straight bit at the end
         plan = [(-1, 0.0, b), (1, k, a), (1, -k, a), (1, 0.0, e)]
         s_target = rng.uniform(s_min, s_max)
         x, y, yaw = ep.goal
@@ -196,13 +167,13 @@ class ParkingEnv(gym.Env):
                     yaw = nyaw
                 s += ds
                 if self.sim.collides(x, y, yaw):
-                    return None                              # this exit path is blocked: resample
+                    return None
                 if s >= s_target:
                     ln, hn = PARALLEL_NOISE
                     c, sn = math.cos(yaw), math.sin(yaw)
                     off = rng.uniform(-ln, ln)
                     return x - sn * off, y + c * off, wrap(yaw + math.radians(rng.uniform(-hn, hn)))
-        return None                                          # path shorter than s_target: resample
+        return None
 
     # -- gym API ----------------------------------------------------------------------
 
@@ -253,9 +224,9 @@ class ParkingEnv(gym.Env):
         obs = self._obs()
         pos_err, yaw_err = self.sim.errors()
         success = pos_err <= self.cfg.pos_tol and yaw_err <= self.cfg.yaw_tol_deg and abs(st.v) <= self.cfg.stop_speed
-        # Kept small on purpose: HER stores every info dict in the replay buffer.
+        # Keep this small, HER stores every info dict in the replay buffer.
         info = {'collision': collided, 'gear_change': gear, 'speed': abs(st.v), 'is_success': success}
-        # Reward from the observed goal vectors, exactly as HER recomputes it for relabelled goals.
+        # Same computation HER uses for relabelled goals.
         reward = float(self.compute_reward(obs['achieved_goal'], obs['desired_goal'], info))
         terminated = success or (collided and self.terminate_on_collision)
         truncated = self.steps >= self.cfg.max_steps
@@ -264,7 +235,7 @@ class ParkingEnv(gym.Env):
                                          steps=self.steps, time_s=self.steps * self.cfg.dt)
         return obs, reward, terminated, truncated, info
 
-    # -- reward (vectorized for HER) ------------------------------------------------------
+    # -- reward (vectorised, HER calls it on whole batches) ------------------------------
 
     def _tolerance_mask(self, achieved, desired):
         s = self.cfg.pos_scale
@@ -287,7 +258,7 @@ class ParkingEnv(gym.Env):
         tpsi = math.radians(tpsi)
         ex, ey, epsi = ex - np.clip(ex, -tx, tx), ey - np.clip(ey, -ty, ty), epsi - np.clip(epsi, -tpsi, tpsi)
         r = self.turn_radius
-        if np.ndim(ex) == 0:      # env.step: one pose (the array version is ~50x slower on one)
+        if np.ndim(ex) == 0:      # single pose: the scalar version is ~50x faster
             return r * rs_length_unit_scalar(ex / r, ey / r, epsi)
         return r * rs_length_unit(ex / r, ey / r, epsi)
 

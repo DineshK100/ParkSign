@@ -12,7 +12,7 @@ setup(
     ],
     install_requires=['setuptools'],
     zip_safe=True,
-    description='Typed parking commands: a local LLM picks the spot, the park action parks.',
+    description='Typed parking requests: a local model reads them, the chooser picks a legal spot.',
     license='MIT',
     entry_points={'console_scripts': [
         'chat = signpark_interaction.chat_ui:main',

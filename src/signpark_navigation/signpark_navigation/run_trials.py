@@ -1,8 +1,7 @@
-"""Batch parking trials (E2 planner accuracy, E3 sign-aware vs. sign-blind).
+"""Run many parking trials in a row (E2 accuracy, E3 sign-aware vs. sign-blind).
 
-Before every trial the car is stopped, teleported back to the spawn pose and the script waits
-until odometry shows it standing still at the spawn, so trials never overlap or inherit motion.
-Every trial is logged by the park server (results_csv of navigation.launch.py).
+Before each trial the car is stopped, put back at the start, and we wait until odometry says it's
+standing still there. The park server logs every trial to its results CSV.
 
     ros2 run signpark_navigation run_trials P04 P05 L01 A01 --repeats 3
     ros2 run signpark_navigation run_trials --all-free --include-no-parking --ignore-sign both   # E3
@@ -49,7 +48,7 @@ class Runner(Node):
             rclpy.spin_once(self, timeout_sec=0.02)
 
     def reset(self, x, y, yaw, tries=5):
-        """Stop, teleport to (x, y, yaw), and wait until odometry confirms the car is at rest there."""
+        """Stop, teleport to (x, y, yaw) and wait until the car is standing still there."""
         for _ in range(tries):
             for _ in range(10):
                 self.cmd.publish(Twist())

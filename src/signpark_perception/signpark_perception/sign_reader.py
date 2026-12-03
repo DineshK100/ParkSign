@@ -1,9 +1,8 @@
 """Sign reader node.
 
-Sign-post positions come from the lot map (the car knows *where* the signs are, not what
-they say). While the car drives, each post is projected into the camera image; when the
-board is large enough in view (or about to leave the view), the best crop is sent to the
-classifier once and the result is published as a SignReading.
+The car knows where the sign posts are, just not what they say. While it drives, each board is
+projected into the side cameras. Once a board is big enough in the image (or about to leave it),
+the best crop goes to the classifier and the answer is published as a SignReading.
 
 Params: backend (ollama|claude|ocr|ground_truth), model (default per backend), min_width_px, good_width_px,
         max_distance, min_facing, max_attempts, save_crops_dir
@@ -51,12 +50,12 @@ class SignReader(Node):
         self.K = {}
         self.pose = None
         self.best = {}        # spot_id -> (width_px, crop)
-        self.done = set()     # spot ids with a final answer
+        self.done = set()     # spots we have an answer for
         self.attempts = {}
         self.busy = set()
         self.lock = threading.Lock()
-        # One worker: the VLM handles one image at a time anyway, and parallel requests only queue
-        # inside Ollama, which inflated the measured latency (2 s -> 14 s over one scan).
+        # One worker is enough: Ollama handles one image at a time, and sending more only made
+        # each request look slower.
         self.jobs = queue.Queue()
         threading.Thread(target=self.worker, daemon=True).start()
 
@@ -94,7 +93,7 @@ class SignReader(Node):
                 if v['width_px'] >= self.good_w:
                     self.submit(spot, key)
             elif key in self.best:
-                self.submit(spot, key)  # sign left this camera's view: classify the best crop we got
+                self.submit(spot, key)  # sign is leaving the view, use the best crop we have
 
     def submit(self, spot, key):
         sid = spot.id
@@ -111,7 +110,7 @@ class SignReader(Node):
             spot, img = self.jobs.get()
             try:
                 self.classify(spot, img)
-            except Exception as e:  # never let one bad image kill the reader
+            except Exception as e:  # one bad image shouldn't stop the reader
                 self.get_logger().error(f'classifying {spot.id} failed: {e}')
                 with self.lock:
                     self.busy.discard(spot.id)

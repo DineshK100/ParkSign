@@ -1,8 +1,8 @@
-"""Sign classifiers: local VLM via Ollama (default), Claude VLM, OCR + keyword baseline,
-and ground truth (for debugging).
+"""Sign classifiers: a local VLM through Ollama (the default), Claude, OCR with keyword rules,
+and a ground-truth stand-in for debugging.
 
-All classifiers take an RGB image (numpy HxWx3 uint8) and return a SignResult.
-They are plain Python (no ROS) so the offline evaluation (E1) uses the same code.
+Each one takes an RGB image (numpy, HxWx3) and returns a SignResult. No ROS in here, so the offline
+evaluation uses exactly the same code as the sign reader node.
 """
 from __future__ import annotations
 
@@ -30,10 +30,10 @@ class SignResult:
 
 def _to_png_b64(img: np.ndarray, min_width: int = 256, max_side: int = 768) -> str:
     pil = Image.fromarray(img)
-    if pil.width < min_width:  # small crops: upscale a bit so the model gets a sensible size
+    if pil.width < min_width:  # tiny crops: scale up a little
         s = min_width / pil.width
         pil = pil.resize((min_width, int(pil.height * s)), Image.BICUBIC)
-    if max(pil.size) > max_side:  # large photos: the vision encoder's cost grows with the pixel count
+    if max(pil.size) > max_side:  # big photos are slow, the vision encoder scales with pixel count
         pil.thumbnail((max_side, max_side), Image.BICUBIC)
     buf = io.BytesIO()
     pil.save(buf, format='PNG')
@@ -79,7 +79,7 @@ class ClaudeClassifier:
     name = 'claude'
 
     def __init__(self, model: str = 'claude-opus-5-5', effort: str = 'low'):
-        import anthropic  # imported lazily so OCR / ground-truth work without the SDK
+        import anthropic  # only needed for this backend
         self._anthropic = anthropic
         self.client = anthropic.Anthropic()
         self.model = model
@@ -92,7 +92,7 @@ class ClaudeClassifier:
                 model=self.model,
                 max_tokens=1024,
                 betas=['server-side-fallback-2026-07-01'],
-                fallbacks='default',  # if a safety classifier declines, the API retries on a fallback model
+                fallbacks='default',
                 output_config={'effort': self.effort, 'format': {'type': 'json_schema', 'schema': SCHEMA}},
                 messages=[{'role': 'user', 'content': [
                     {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png',
@@ -121,12 +121,11 @@ class ClaudeClassifier:
 
 
 # ---------------------------------------------------------------------------
-# Local VLM via Ollama (default; no API key, runs on the GPU)
+# Local VLM via Ollama (the default, no API key needed)
 # ---------------------------------------------------------------------------
 
 class OllamaClassifier:
-    """Any Ollama vision model (default qwen2.5vl:3b). Uses Ollama's JSON-schema `format`
-    so the answer is always one of the allowed classes."""
+    """Any Ollama vision model. The JSON schema in the request keeps the answer to our classes."""
 
     name = 'ollama'
 
@@ -147,7 +146,7 @@ class OllamaClassifier:
         }).encode()
         req = urllib.request.Request(self.host + '/api/chat', data=body, headers={'Content-Type': 'application/json'})
         text, err = None, ''
-        for _ in range(2):  # one retry (model loading, GPU busy)
+        for _ in range(2):  # retry once, e.g. while the model is still loading
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as r:
                     text = json.loads(r.read())['message']['content']
@@ -163,7 +162,7 @@ class OllamaClassifier:
             return SignResult('unknown', raw=text, latency_s=dt)
         cls = d.get('sign_class', 'unknown')
         if cls not in SIGN_CLASSES:
-            # small local models sometimes read the text right but pick "unknown": fall back to keywords
+            # small models sometimes read the text fine but still answer "unknown"
             cls = keyword_class(d.get('text_read', ''))
         return SignResult(cls, d.get('text_read', ''), float(d.get('confidence', 0.0) or 0.0), dt, text)
 
@@ -172,7 +171,7 @@ class OllamaClassifier:
 # OCR baseline (Tesseract + keyword rules)
 # ---------------------------------------------------------------------------
 
-# Order matters: "NO PARKING" must win over plain "PARKING" rules.
+# Checked in order, so "NO PARKING" wins over the plain parking rules.
 KEYWORD_RULES = [
     ('no_parking', [r'\bNO\s*PARK', r'TOW', r'FIRE\s*LANE', r'NO\s*STOPPING']),
     ('back_in', [r'BACK', r'REVERSE']),
@@ -200,7 +199,7 @@ class OcrClassifier:
     def classify(self, img: np.ndarray) -> SignResult:
         t0 = time.time()
         pil = Image.fromarray(img).convert('L')
-        if pil.width < 600:  # Tesseract likes ~30 px tall characters
+        if pil.width < 600:  # Tesseract does best with characters around 30 px tall
             s = 600 / pil.width
             pil = pil.resize((600, int(pil.height * s)), Image.BICUBIC)
         text = self.tess.image_to_string(pil, config='--psm 6')
@@ -209,7 +208,7 @@ class OcrClassifier:
 
 
 class GroundTruthClassifier:
-    """Returns the true class (set per call). Lets you test everything downstream without API calls."""
+    """Just returns the true class, for testing the rest of the pipeline without a model."""
     name = 'ground_truth'
 
     def classify(self, img: np.ndarray, truth: str = 'unknown') -> SignResult:

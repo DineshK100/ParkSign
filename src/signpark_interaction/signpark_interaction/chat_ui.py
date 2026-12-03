@@ -1,15 +1,16 @@
-"""Type-to-park window: type a request ("back in somewhere near the entrance"), the local LLM turns it
-into a structured request, a legal spot is chosen from the live lot map, and the park action runs.
+"""Chat window: type where you want to park ("back in somewhere near the entrance") and the car
+goes there. The model turns the text into a request, commands.choose() picks a legal spot from the
+live lot map, and the park action does the driving.
 
-    ros2 run signpark_interaction chat                                   # qwen2.5vl:3b (same model as the sign reader)
-    ros2 run signpark_interaction chat --ros-args -p parser:=keywords     # no LLM
+    ros2 run signpark_interaction chat
+    ros2 run signpark_interaction chat --ros-args -p parser:=keywords     # no model
 
-Needs the simulator, navigation and lot_map running (README section 3) and `ollama serve`.
-Params: model, host, parser (llm|keywords), default_method (planner|rl|rl_handoff), timeout (s, 300),
-        keep_alive (Ollama; '30m' default). On a machine with < 12 GB of RAM and no GPU, unload the model
-        once after the sign-reading scan (`ollama stop qwen2.5vl:3b`): reading images grows it to ~5 GB
-        and Gazebo then swaps until driving times out; reloaded for text only it stays ~3 GB.
-        keep_alive '0' (unload after every request) is not a fix: Ollama hung under memory pressure.
+Needs the simulator, navigation, lot_map and `ollama serve`. Parameters: model, host, parser
+(llm or keywords), default_method (planner, rl or rl_handoff), timeout (s), keep_alive.
+
+On a machine with less than ~12 GB of RAM and no GPU, run `ollama stop qwen2.5vl:3b` once after the
+sign-reading scan. Reading images makes the model grow to about 5 GB, and Gazebo then starts
+swapping. Reloaded for text only, it stays around 3 GB.
 """
 import queue
 import threading
@@ -33,12 +34,12 @@ class ChatNode(Node):
     def __init__(self, ui_queue):
         super().__init__('park_chat')
         p = self.declare_parameter
-        self.model = p('model', 'qwen2.5vl:3b').value   # the sign reader's model: one model for both
+        self.model = p('model', 'qwen2.5vl:3b').value   # same model as the sign reader
         host = p('host', 'http://localhost:11434').value
         kind = p('parser', 'llm').value
         self.default_method = p('default_method', 'planner').value
         keep = p('keep_alive', '30m').value
-        # s per request; a CPU-only machine shared with the Gazebo window can need 1-2 min
+        # seconds per request; on a CPU shared with Gazebo this can take a minute or two
         timeout = float(p('timeout', 300.0).value)
         self.parser = (KeywordParser() if kind == 'keywords'
                        else LLMParser(self.model, host, timeout=timeout, keep_alive=keep))
@@ -64,7 +65,7 @@ class ChatNode(Node):
     def on_odom(self, m):
         self.car_xy = (m.pose.pose.position.x, m.pose.pose.position.y)
 
-    # runs in a worker thread
+    # called from a worker thread
     def on_command(self, text):
         req = self.parser.parse(text)
         lat = f' ({self.parser.last_latency:.1f} s)' if self.parser.name == 'llm' else ''
@@ -197,7 +198,7 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
-        rclpy.try_shutdown()          # stops spin() first, so the node is not destroyed under it
+        rclpy.try_shutdown()          # stop spinning before destroying the node
         spinner.join(timeout=2.0)
         node.destroy_node()
 

@@ -3,7 +3,7 @@
 <package format="3">
   <name>signpark_perception</name>
   <version>0.1.0</version>
-  <description>VLM sign reader, OCR baseline, lot map.</description>
+  <description>VLM sign reader, OCR baseline, lidar occupancy and the lot map.</description>
   <maintainer email="drkarnat@ncsu.edu">Dinesh Karnati</maintainer>
   <maintainer email="pthapa4@ncsu.edu">Pratik Thapa</maintainer>
   <license>MIT</license>

@@ -1,5 +1,5 @@
 #!/bin/bash
-# E1 on the real sign photos: cropped signs, then the full photos (qwen2.5vl:3b via Ollama).
+# E1 on the real sign photos, first the crops and then the full photos.
 cd "$(dirname "$0")/.."
 source setup.sh >/dev/null 2>&1
 for d in signs signs_full; do

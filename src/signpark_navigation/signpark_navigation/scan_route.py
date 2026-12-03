@@ -40,7 +40,7 @@ class ScanRoute(Node):
         while self.odom is None and rclpy.ok():
             rclpy.spin_once(self, timeout_sec=0.2)
         x0, y0, _ = self.odom
-        # straight lane from slightly ahead of the car to end_x (pure pursuit merges onto it)
+        # a straight line down the aisle; pure pursuit merges onto it
         xs = np.arange(x0 + 2.0, self.end_x, 0.2)
         path = np.stack([xs, np.full_like(xs, self.lane_y), np.zeros_like(xs)], axis=1)
         f = SegmentFollower(path, 1, self.car, TrackerConfig(v_max=self.speed, lookahead=3.0))

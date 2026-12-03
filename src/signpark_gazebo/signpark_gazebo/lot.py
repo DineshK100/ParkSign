@@ -1,8 +1,7 @@
-"""Parking-lot geometry and scenario randomization.
+"""Parking lot geometry and random scenarios.
 
-A *layout* (config/lot.yaml) describes where the spots are. A *scenario* adds
-what changes between runs: which sign class / which photo each spot's post
-carries and which spots are occupied by parked cars.
+The layout (config/lot.yaml) says where the spots are. A scenario adds what changes per seed:
+which sign (and which photo of it) each post carries, and which spots have a car in them.
 """
 from __future__ import annotations
 
@@ -81,7 +80,7 @@ def load_layout(path: str | None = None) -> Lot:
         yaw = math.radians(row['into_yaw_deg'])
         dx, dy = math.cos(yaw), math.sin(yaw)
         for i in range(row['count']):
-            if 'first_entry' in row:  # angled: given entry midpoint, center is half a length inside
+            if 'first_entry' in row:  # angled rows are given by the entry midpoint
                 ex = row['first_entry'][0] + i * row['step'][0]
                 ey = row['first_entry'][1] + i * row['step'][1]
                 cx, cy = ex + dx * row['length'] / 2, ey + dy * row['length'] / 2
@@ -89,7 +88,7 @@ def load_layout(path: str | None = None) -> Lot:
                 cx = row['first_center'][0] + i * row['step'][0]
                 cy = row['first_center'][1] + i * row['step'][1]
             if row['geometry'] == 'parallel':
-                # sign on the curb side (to the right of the parked heading), facing the aisle
+                # sign on the curb side, facing the aisle
                 nx, ny = math.sin(yaw), -math.cos(yaw)
                 off = row['width'] / 2 + sign_cfg['setback']
             else:
@@ -106,8 +105,7 @@ def load_layout(path: str | None = None) -> Lot:
 
 
 def find_sign_images(signs_dir: str | None = None) -> dict:
-    """{class: [image paths]}. Real photos go in signs/<class>/; synthetic placeholders are
-    used only for classes that have no real photos yet."""
+    """{class: [image paths]}. Real photos win; the synthetic placeholders are only a fallback."""
     signs_dir = signs_dir or os.path.join(share_dir(), 'signs')
     out = {}
     for cls in SIGN_CLASSES:
@@ -120,23 +118,22 @@ def find_sign_images(signs_dir: str | None = None) -> dict:
 
 def make_scenario(lot: Lot, seed: int, signs_dir: str | None = None,
                   force: dict | None = None) -> Lot:
-    """Randomize sign classes, sign photos and occupancy. `force` = {spot_id: class}."""
+    """Pick signs, sign photos and occupancy for a seed. `force` = {spot_id: class}."""
     rng = random.Random(seed)
-    img_rng = random.Random(seed + 104729)   # sign images have their own stream (see below)
+    img_rng = random.Random(seed + 104729)   # separate stream for the photos, see below
     images = find_sign_images(signs_dir)
     for s in lot.spots:
         classes, weights = zip(*s.allowed_classes.items())
         s.sign_class = rng.choices(classes, weights=weights)[0]
         if force and s.id in force:
             s.sign_class = force[s.id]
-        # The image used to be drawn from `rng` out of 3 placeholders per class. Keep consuming the
-        # main stream exactly as then, so a seed gives the same signs and occupancy no matter how
-        # many sign images exist (all recorded results use these scenarios).
+        # The photo used to come from `rng` (3 placeholders per class). We still draw from it the
+        # same way so every seed keeps the lot our results were recorded on, whatever photos exist.
         rng.randrange(3)
         pool = images.get(s.sign_class) or []
         s.sign_image = pool[img_rng.randrange(len(pool))] if pool else ''
         s.occupied = rng.random() < lot.occupancy_prob
-    # always keep at least one legal free spot of each geometry
+    # make sure each kind of spot has at least one free, legal one
     for geom in ('perpendicular', 'parallel', 'angled'):
         legal = [s for s in lot.spots if s.geometry == geom and s.sign_class != 'no_parking']
         if legal and all(s.occupied for s in legal):
@@ -152,7 +149,7 @@ def save_scenario(lot: Lot, path: str, seed: int):
 
 
 def load_scenario(path: str, layout_path: str | None = None) -> Lot:
-    """Layout + the scenario fields saved by save_scenario()."""
+    """Load a scenario written by save_scenario()."""
     lot = load_layout(layout_path)
     with open(path) as f:
         data = yaml.safe_load(f)

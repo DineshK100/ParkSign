@@ -1,18 +1,18 @@
-"""Project a sign board (known position from the lot map) into the front camera image."""
+"""Where a sign board shows up in a camera image (we know where the board is from the lot map)."""
 from __future__ import annotations
 
 import math
 
 import numpy as np
 
-BOARD_FORWARD = 0.111  # face offset in front of the pole, see world_gen._sign_post
+BOARD_FORWARD = 0.111  # how far the face sits in front of the pole (world_gen._sign_post)
 
 
 def board_corners_world(sign_x, sign_y, sign_yaw, center_z, width, height):
-    """4 corners (3D, map frame) of the sign face."""
+    """The 4 corners of the sign face, in 3D map coordinates."""
     fx, fy = math.cos(sign_yaw), math.sin(sign_yaw)
     cx, cy = sign_x + BOARD_FORWARD * fx, sign_y + BOARD_FORWARD * fy
-    lx, ly = -fy, fx  # lateral direction of the board
+    lx, ly = -fy, fx  # along the board, sideways
     pts = []
     for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
         pts.append((cx + a * width / 2 * lx, cy + a * width / 2 * ly, center_z + b * height / 2))
@@ -20,8 +20,8 @@ def board_corners_world(sign_x, sign_y, sign_yaw, center_z, width, height):
 
 
 def project(points_world, car_x, car_y, car_yaw, cam_xyz, cam_yaw, img_w, img_h, hfov, K=None):
-    """Pinhole projection for a level camera mounted at cam_xyz with heading cam_yaw (base_link).
-    Returns (N,2) pixel coords and (N,) depth (distance along the optical axis)."""
+    """Pinhole projection for a level camera at cam_xyz / cam_yaw on the car.
+    Returns pixel coordinates (N, 2) and depth along the optical axis (N,)."""
     c, s = math.cos(car_yaw), math.sin(car_yaw)
     camx = car_x + c * cam_xyz[0] - s * cam_xyz[1]
     camy = car_y + s * cam_xyz[0] + c * cam_xyz[1]
@@ -42,7 +42,8 @@ def project(points_world, car_x, car_y, car_yaw, cam_xyz, cam_yaw, img_w, img_h,
 
 
 def sign_view(spot, car_pose, cam, board, img_w, img_h, K=None, margin=8):
-    """Return dict(bbox=(u0,v0,u1,v1), width_px, distance, facing) if the board is fully in view, else None."""
+    """bbox, width in pixels, distance and how squarely it faces us, or None if the board isn't fully
+    in view."""
     x, y, yaw = car_pose
     pts = board_corners_world(spot.sign_x, spot.sign_y, spot.sign_yaw, board['center_z'],
                               board['width'], board['height'])
@@ -53,7 +54,7 @@ def sign_view(spot, car_pose, cam, board, img_w, img_h, K=None, margin=8):
     u1, v1 = uv.max(axis=0)
     if u0 < margin or v0 < margin or u1 > img_w - margin or v1 > img_h - margin:
         return None
-    # how squarely the sign faces the camera (1 = head on)
+    # 1 means the sign faces the camera head on
     vx, vy = x - spot.sign_x, y - spot.sign_y
     dist = math.hypot(vx, vy)
     facing = (math.cos(spot.sign_yaw) * vx + math.sin(spot.sign_yaw) * vy) / max(dist, 1e-6)

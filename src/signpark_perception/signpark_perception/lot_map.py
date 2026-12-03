@@ -1,11 +1,11 @@
-"""Lot map node: spot geometry + sign classes learned from the sign reader + occupancy.
+"""Lot map node: every spot, what its sign says, and whether it's taken.
 
-Publishes /signpark/lot_state (LotState, latched) and /signpark/lot_markers (RViz).
-Params: reveal_signs (bool) - start with ground-truth sign classes (skip the scan; for
-        testing parking on its own).
-        occupancy_source - "lidar" (default): estimated from /scan + /odom (occupancy.py), a spot
-        is "unknown" until seen; "ground_truth": from the scenario file.
-In simulation the estimate is compared with the scenario and the accuracy is logged.
+Publishes /signpark/lot_state (latched) and /signpark/lot_markers for RViz.
+Parameters:
+  reveal_signs      start with the true signs instead of waiting for the sign reader
+  occupancy_source  "lidar" (default, a spot stays unknown until the lidar has seen it) or
+                    "ground_truth" (straight from the scenario file)
+Since this is a simulation, it also logs how its picture compares with the scenario.
 """
 import math
 
@@ -24,7 +24,7 @@ from signpark_msgs.msg import LotState, SignReading, SpotInfo
 from signpark_perception.common import declare_scenario, yaw_from_quat
 from signpark_perception.occupancy import OccupancyMap
 
-LIDAR_X = 1.35   # m ahead of base_link (car.yaml lidar xyz)
+LIDAR_X = 1.35   # m in front of base_link, from car.yaml
 
 COLORS = {
     'unknown': (0.6, 0.6, 0.6), 'head_in': (0.1, 0.8, 0.2), 'back_in': (0.2, 0.4, 1.0),
@@ -120,7 +120,7 @@ class LotMap(Node):
                 x, y = dx * sp.length / 2, dy * sp.width / 2
                 m.points.append(Point(x=sp.center.x + c * x - s_ * y, y=sp.center.y + s_ * x + c * y, z=0.05))
             arr.markers.append(m)
-            # arrow = required heading once parked (from the sign class)
+            # the arrow shows which way the car should face once parked
             if sp.sign_class in ('head_in', 'back_in', 'parallel', 'angled'):
                 yaw = sp.center.theta + (math.pi if sp.sign_class == 'back_in' else 0.0)
                 a = Marker()

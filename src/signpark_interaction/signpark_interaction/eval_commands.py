@@ -1,17 +1,15 @@
-"""E4: typed parking commands -> spot, scored offline on the scenario files (no Gazebo needed).
+"""E4: how well typed requests turn into the right spot. Runs offline on the scenario files.
 
-    ros2 run signpark_interaction eval_commands                         # qwen2.5vl:3b (the system's model)
+    ros2 run signpark_interaction eval_commands
     ros2 run signpark_interaction eval_commands --models qwen2.5vl:3b qwen2.5:3b qwen2.5:1.5b --direct
     python -m signpark_interaction.eval_commands --parsers keywords
 
-Every command has a hand-written gold Request. The gold spot for a scenario is choose(gold) on the
-true lot (ground-truth signs and occupancy, car at the spawn). A system is scored on
-  request   all parsed fields equal the gold (near: "any" and "car" count as equal, both rank by
-            distance from the car)
-  spot      it ends with the gold spot (or, like the gold, with no spot / the same non-park action)
-  illegal   it picked an occupied or no-parking spot, or one whose sign forbids the requested
-            maneuver (only the direct LLM can do this; the chooser filters them out)
-Rows go to results/e4_commands.csv.
+Each command comes with the Request we expect (written by hand). The right spot is whatever the
+chooser returns for that Request on the real lot, with the car at the entrance. We report:
+  request   did the parser get every field right ("any" and "car" for `near` count as the same)
+  spot      did it end up at the right spot (or correctly at no spot)
+  illegal   did it pick a spot it's not allowed to use (taken, no parking, or the wrong maneuver)
+Results go to results/e4_commands.csv.
 """
 import argparse
 import csv
@@ -27,7 +25,7 @@ def R(**kw):
     return Request(**kw)
 
 
-# (command, gold request)
+# (command, what it should be understood as)
 COMMANDS = [
     ('park near the entrance', R(near='entrance')),
     ('I need to back in, closest spot please', R(maneuver='back_in', near='car')),
@@ -65,7 +63,7 @@ COMMANDS = [
     ('my trunk should face the aisle', R(maneuver='head_in')),
 ]
 
-# Held-out set: written before any prompt tuning and never used to tune the prompt.
+# Written before we touched the prompt, and never used to tune it.
 HELDOUT = [
     ('back the car into P06', R(spot_id='P06', maneuver='back_in')),
     ("I'm towing nothing, just find a free head-in spot near the entrance", R(maneuver='head_in', near='entrance')),
@@ -96,7 +94,7 @@ def same_request(a: Request, b: Request) -> bool:
 
 
 def outcome(req: Request, spots, car_xy):
-    """What the system ends up doing: ('park', spot id or None) or (action, None)."""
+    """What happens for this request: ('park', spot or None), or (action, None)."""
     if req.action != 'park':
         return (req.action, None)
     c = choose(req, spots, car_xy)

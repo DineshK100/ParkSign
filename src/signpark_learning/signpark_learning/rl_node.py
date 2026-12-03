@@ -1,18 +1,16 @@
-"""RL parking policy node (method B in Gazebo).
+"""Runs the trained RL policy in Gazebo.
 
-    ros2 run signpark_learning rl_node --ros-args -p model:=src/signpark_learning/policies/her_v6/best.zip
+    ros2 run signpark_learning rl_node --ros-args -p model:=src/signpark_learning/policies/her_v7/final.zip
 
-Waits for /signpark/rl_command (JSON from park_server):
-    {"active": true, "spot_id": "P03", "goal": [x, y, yaw]}    start driving to the goal
+park_server tells it what to do on /signpark/rl_command (JSON):
+    {"active": true, "spot_id": "P03", "goal": [x, y, yaw]}    drive to the goal
     {"active": false}                                          stop
-While active it builds the same observation as the 2D training env every 0.1 s of *sim* time
-(odometry pose + speed, its own steering state, /scan reduced to the policy's lidar sectors, the
-goal), runs the policy and publishes /cmd_vel (Ackermann twist, like the planner's tracker).
-When the car meets the training env's success condition (within SimConfig's pos/yaw tolerance and
-slower than stop_speed) the node brakes and holds: training episodes *end* there, so the policy never
-learned to stand still and keeps rocking back and forth if left in control (first Gazebo test: 3 cm /
-1 deg off after the handoff, then 23 direction changes until the timeout).
-park_server decides success / failure and logs the trial; this node only drives.
+While active it builds the same observation as the training env every 0.1 s of simulated time,
+runs the policy and publishes /cmd_vel.
+
+Once the car is parked well enough it brakes and holds. Training episodes end at that point, so the
+policy never learned to stand still, and left alone it rocks back and forth. park_server decides
+whether the attempt succeeded; this node only drives.
 """
 from __future__ import annotations
 
@@ -46,7 +44,7 @@ def yaw_of(q):
 
 class RLNode(Node):
     def __init__(self):
-        # the policy was trained at 0.1 s steps: run on Gazebo's clock (real-time factor ~0.7 here)
+        # trained with 0.1 s steps, so run on Gazebo's clock rather than wall time
         super().__init__('rl_policy', parameter_overrides=[Parameter('use_sim_time', value=True)])
         p = self.declare_parameter
         model_path = os.path.expanduser(p('model', DEFAULT_MODEL).value)

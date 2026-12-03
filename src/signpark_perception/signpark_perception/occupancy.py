@@ -1,13 +1,11 @@
-"""Spot occupancy from the lidar (pure numpy; used by lot_map, tested without ROS).
+"""Which spots are taken, from the lidar. Plain numpy, used by lot_map.
 
-Each scan gives every spot one of three votes:
-  occupied  >= min_hits returns inside the spot (shrunk by a margin, so the neighbours, the sign post
-            and the curb do not count; a parked car's faces lie well inside)
-  free      no such returns, and >= min_free_rays beams pass *through* the spot's central area
-            (they ended beyond it, so nothing is parked there)
-  no info   the spot was out of range or hidden behind other cars
-The votes are summed (clamped) per spot; a spot is reported once |score| >= decide.
-The lidar is mounted at 1.35 m: parked cars (1.5 m) are seen, the 0.15 m curb is not.
+Every scan votes on every spot:
+  occupied  enough hits inside the spot (shrunk a little so neighbours, the sign post and the
+            curb don't count)
+  free      no hits inside, and a couple of beams went straight through the middle of the spot
+  no vote   out of range, or hidden behind other cars
+Votes add up per spot (capped), and once the score is high or low enough we call it.
 """
 from __future__ import annotations
 
@@ -19,14 +17,14 @@ import numpy as np
 
 @dataclass
 class OccupancyConfig:
-    margin_long: float = 0.25      # m shrunk off each end of the spot (along its length)
-    margin_lat: float = 0.30       # m shrunk off each side
-    core_long: float = 1.0         # half size of the central area free beams must cross (m)
+    margin_long: float = 0.25      # m trimmed off each end of the spot
+    margin_lat: float = 0.30       # m trimmed off each side
+    core_long: float = 1.0         # half size of the middle area a "free" beam has to cross (m)
     core_lat: float = 0.5
     min_hits: int = 4
     min_free_rays: int = 2
-    max_range: float = 15.0        # ignore spots / returns farther than this (m)
-    ray_step: float = 0.1          # m, sampling along a beam for the free test
+    max_range: float = 15.0        # m, ignore anything further away
+    ray_step: float = 0.1          # m, step along a beam for the free test
     clamp: int = 6
     decide: int = 2
 
@@ -52,7 +50,7 @@ def _in_rect(px, py, cx, cy, yaw, half_l, half_w):
 
 
 def scan_votes(spots, ox, oy, angles, ranges, cfg: OccupancyConfig, range_min=0.3):
-    """One scan -> {spot_id: +1 occupied / -1 free / 0 no info}.
+    """Votes from one scan: {spot_id: +1 occupied, -1 free, 0 no idea}.
     spots: objects with id, cx, cy, yaw, length, width. (ox, oy): lidar position (map frame);
     angles: beam angles in the map frame; ranges: measured ranges (inf / nan / > max = no return)."""
     r = np.asarray(ranges, dtype=np.float64)
@@ -60,7 +58,7 @@ def scan_votes(spots, ox, oy, angles, ranges, cfg: OccupancyConfig, range_min=0.
     rr = np.where(hit, r, cfg.max_range)
     ca, sa = np.cos(angles), np.sin(angles)
     hx, hy = ox + rr[hit] * ca[hit], oy + rr[hit] * sa[hit]
-    # samples along every beam up to its end (a little short of a return, so it is not counted)
+    # points along each beam, stopping just short of whatever it hit
     steps = np.arange(cfg.ray_step, cfg.max_range, cfg.ray_step)
     along = steps[None, :] < (rr[:, None] - 0.3)
     sx = ox + steps[None, :] * ca[:, None]

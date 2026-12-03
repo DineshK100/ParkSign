@@ -1,9 +1,9 @@
-"""Summarize results/park_trials.csv (E2: parking accuracy, E3: sign-aware vs. sign-blind).
+"""Summarise results/park_trials.csv (E2 accuracy, E3 sign-aware vs. sign-blind).
 
     ros2 run signpark_navigation trial_report                       # all rows
     ros2 run signpark_navigation trial_report --since "2026-11-27"  # only newer trials
 
-Rows whose message says the planner/server was not running are skipped (setup errors, not trials).
+Rows where the planner or server wasn't running are skipped, since those are setup mistakes.
 """
 import argparse
 import csv
@@ -29,7 +29,7 @@ def summarize(rows, key):
         g = groups[k]
         ok = [r for r in g if r['success'] == 'True']
         comp = [r for r in g if r['sign_compliant'] == 'True']
-        # correct behaviour: refuse a "no parking" spot, otherwise park in the orientation the sign requires
+        # correct = refused a no-parking spot, or parked facing the way the sign says
         both = [r for r in g if r['sign_compliant'] == 'True' and
                 (r['success'] == 'True' or r['message'].startswith('refused'))]
         med = lambda c, rs=ok: f"{st.median(float(r[c]) for r in rs):.2f}" if rs else '-'

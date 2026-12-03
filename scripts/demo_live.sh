@@ -1,10 +1,10 @@
 #!/bin/bash
-# Live demo on the desktop (seed 1): Gazebo window, navigation, lot map (signs pre-loaded, occupancy
-# from the lidar), the RL hand-off policy, and the chat window. Then record:
+# Live demo (seed 1): opens Gazebo and the chat window with everything else running behind them.
+# The signs are pre-loaded, occupancy still comes from the lidar. Then:
 #   bash scripts/scan.sh          # clip 1: scan drive (lidar marks every spot)
 #   bash scripts/reset_car.sh     # before each parking clip
 #   type into the chat window     # clips 2-6
-# Usage: bash scripts/demo_live.sh [rviz]      (rviz: also open RViz: spots, signs, planned path)
+# Usage: bash scripts/demo_live.sh [rviz]      (rviz also opens RViz)
 cd "$(dirname "$0")/.."
 source setup.sh >/dev/null 2>&1
 [ -n "$WAYLAND_DISPLAY$DISPLAY" ] || export DISPLAY=:0

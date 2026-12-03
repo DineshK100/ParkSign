@@ -1,8 +1,9 @@
-"""Generate the Gazebo world (SDF) and the Nav2 occupancy map for one scenario.
+"""Builds the Gazebo world and the Nav2 map for a scenario.
 
     ros2 run signpark_gazebo make_scenario --seed 3
-writes ~/.ros/signpark/scenario_3/{world.sdf, scenario.yaml, map.pgm, map.yaml}.
-The sim launch file calls the same functions, so you rarely need to run it by hand.
+
+writes ~/.ros/signpark/scenario_3/{world.sdf, scenario.yaml, map.pgm, map.yaml}. The sim launch
+file does this for you, so you rarely need to run it yourself.
 """
 from __future__ import annotations
 
@@ -38,7 +39,8 @@ def _box(name, x, y, z, yaw, sx, sy, sz, rgba, collide=True, static=True):
 
 
 def obstacles(lot: Lot):
-    """Static obstacles as rotated rectangles (cx, cy, yaw, sx, sy, kind). Shared by world + map + RL env."""
+    """Static obstacles as rectangles (cx, cy, yaw, sx, sy, kind). The world, the map and the RL env
+    all use this list."""
     b = lot.bounds
     w, h = b['xmax'] - b['xmin'], b['ymax'] - b['ymin']
     mx, my = (b['xmax'] + b['xmin']) / 2, (b['ymax'] + b['ymin']) / 2

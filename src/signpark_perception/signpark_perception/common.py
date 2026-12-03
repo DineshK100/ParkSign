@@ -1,4 +1,4 @@
-"""Small helpers shared by the SignPark ROS nodes."""
+"""Small helpers shared by the perception nodes."""
 import math
 import os
 

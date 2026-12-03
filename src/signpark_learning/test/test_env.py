@@ -1,4 +1,4 @@
-"""Checks for the 2D parking environment (run: python -m pytest src/signpark_learning/test -q)."""
+"""Tests for the 2D parking environment: python -m pytest src/signpark_learning/test -q"""
 import math
 
 import numpy as np
@@ -34,7 +34,7 @@ def test_turning_circle_matches_min_radius():
         pts.append((sim.state.x, sim.state.y))
     pts = np.array(pts)
     r_expected = sim.car.min_turning_radius
-    # circle center is at (0, R) for a left turn from the origin heading +x
+    # turning left from the origin, the circle's centre is at (0, R)
     r = np.linalg.norm(pts - np.array([0.0, r_expected]), axis=1)
     assert np.allclose(r, r_expected, atol=0.02)
 
@@ -98,20 +98,20 @@ def test_lidar_does_not_see_the_curb():
     ep = sim.make_episode(spot_id='L02', sign_class='parallel')
     sim.reset(ep, CarState(*ep.goal, 0, 0))
     rays = sim.lidar(noise=False)
-    # sectors pointing back-right (-115 / -125 deg in base_link) cross the curb ~1.5 m away, but the
-    # curb is invisible, so they see past it. (Straight right, -90 deg, is the spot's sign post.)
+    # the beams going back and to the right cross the curb about 1.5 m away, but the lidar can't see
+    # the curb, so they read further (straight right is the sign post)
     ang = np.degrees(sector_angles(sim.cfg.n_rays))
     for a in (-115, -125):
         assert rays[np.argmin(np.abs(ang - a))] > 3.0
     assert 'curb' in [r[5] for r in ep.obs_set.rects]
-    # yet the footprint does collide with the curb if pushed 1 m to the right
+    # but the car does hit the curb if we push it 1 m to the right
     x, y, yaw = ep.goal
     assert sim.collides(x + math.sin(yaw) * 1.0, y - math.cos(yaw) * 1.0, yaw)
 
 
 def test_scan_to_sectors_matches_sim_lidar():
-    """A Gazebo-like scan (360 beams over -3.14159..3.14159) reduced by scan_to_sectors() - what the ROS
-    node will do with the real /scan - equals the sim's own lidar observation."""
+    """A Gazebo-style scan run through scan_to_sectors(), like the ROS node does, gives the same
+    sectors as the sim's own lidar."""
     sim = det_sim(2)
     ep = sim.make_episode(spot_id='P04', sign_class='head_in')
     sim.reset(ep, CarState(-2.0, 0.0, 0.1, 0, 0))
@@ -128,11 +128,11 @@ def test_lidar_sees_thin_sign_pole():
     sim = det_sim()
     ep = sim.make_episode(spot_id='P04', sign_class='head_in')
     s = ep.spot
-    # car in the aisle, the P04 pole straight ahead of the lidar at ~4 m
+    # car in the aisle with the P04 sign post about 4 m straight ahead
     lx, ly = s.sign_x, s.sign_y - 4.0
     sim.reset(ep, CarState(lx - sim.lidar_offset * 0.0, ly - sim.lidar_offset, math.pi / 2, 0, 0))
     rays = sim.lidar(noise=False)
-    ahead = np.argmin(np.abs(sector_angles(sim.cfg.n_rays)))   # sectors at -5 / +5 deg
+    ahead = np.argmin(np.abs(sector_angles(sim.cfg.n_rays)))
     assert min(rays[ahead], rays[ahead - 1]) == pytest.approx(4.0 - 0.06, abs=0.05)
 
 
@@ -159,7 +159,7 @@ def test_desired_goal_encodes_sign():
 
 
 def _straight_in(env, sign_class, spot_id='P04', dist=3.0):
-    """Start `dist` m outside the goal on the spot axis and drive straight in (scripted)."""
+    """Start `dist` m out of the spot and drive straight in."""
     obs, _ = env.reset(options={'spot_id': spot_id, 'sign_class': sign_class, 'level': 0})
     gx, gy, gyaw = env.sim.ep.goal
     d = 1.0 if sign_class == 'head_in' else -1.0           # forwards in / reverse in
@@ -167,7 +167,7 @@ def _straight_in(env, sign_class, spot_id='P04', dist=3.0):
     env.reset(options={'spot_id': spot_id, 'sign_class': sign_class, 'start': (sx, sy, gyaw)})
     for _ in range(env.cfg.max_steps):
         st = env.sim.state
-        rem = (gx - st.x) * math.cos(gyaw) + (gy - st.y) * math.sin(gyaw)   # signed distance to go
+        rem = (gx - st.x) * math.cos(gyaw) + (gy - st.y) * math.sin(gyaw)   # distance left
         v_des = float(np.clip(0.8 * rem, -0.5, 0.5))
         a = float(np.clip((v_des - st.v) / (env.cfg.accel_max * env.cfg.dt), -1, 1))
         obs, r, term, trunc, info = env.step([a, 0.0])
@@ -185,7 +185,7 @@ def test_scripted_straight_in_succeeds(cls):
 
 
 def test_wrong_way_is_not_success():
-    """Driving head-in into a back-in spot ends with the heading 180 deg off -> no success."""
+    """Driving nose-first into a back-in spot leaves the car facing the wrong way, so no success."""
     env = ParkingEnv(cfg=SimConfig(randomize=False), seed=0)
     env.reset(options={'spot_id': 'P04', 'sign_class': 'back_in', 'level': 0})
     g = env.sim.ep.goal
@@ -201,7 +201,7 @@ def test_collision_bumps_back_and_penalizes():
     g = env.sim.ep.goal
     env.reset(options={'spot_id': 'P04', 'sign_class': 'head_in', 'start': tuple(g)})
     hit = None
-    for _ in range(100):  # drive forward into the wall / sign post at the end of the spot
+    for _ in range(100):  # drive into whatever is at the end of the spot
         _, r, _, _, info = env.step([1.0, 0.0])
         if info['collision']:
             hit = r
@@ -227,7 +227,7 @@ def test_compute_reward_vectorized_matches_step():
     batch = env.compute_reward(np.array(ach), np.array(des), np.array(infos))
     assert batch.shape == (300,)
     assert np.allclose(batch, rewards, atol=1e-5)
-    # HER relabelling: achieved == desired is a success (if slow) and gets the best reward
+    # when HER relabels a goal as the pose we reached, that has to count as success
     same = env.compute_reward(np.array(ach), np.array(ach), np.array([{'speed': 0.0}] * 300))
     assert np.allclose(same, env.success_reward)
 
@@ -247,7 +247,7 @@ def test_gymnasium_and_sb3_env_checkers():
 
 
 def test_low_levels_start_outside_the_spot_on_the_way_in():
-    """Level 0-2 starts are backed out along the way in, never sideways-offset inside the spot."""
+    """Level 0-2 starts are backed out along the way in, not shifted sideways inside the spot."""
     from signpark_learning.env import APPROACH_LEVELS
     env = ParkingEnv(cfg=SimConfig(randomize=False), seed=5)
     for level in range(3):
@@ -264,8 +264,7 @@ def test_low_levels_start_outside_the_spot_on_the_way_in():
 
 
 def test_parallel_starts_lie_on_an_exit_path():
-    """Parallel level 0-2 starts: out on the aisle side, distance from the goal growing with the level,
-    and reachable (the exit path itself was collision-checked)."""
+    """Parallel starts for levels 0-2 are on the aisle side and get further away each level."""
     env = ParkingEnv(cfg=SimConfig(randomize=True), seed=6)
     med = []
     for level in range(3):
@@ -274,7 +273,7 @@ def test_parallel_starts_lie_on_an_exit_path():
             env.reset(options={'geometry': 'parallel', 'sign_class': 'parallel', 'level': level})
             xs, ys, yaws = env.sim.pose_spot(noise=False)
             gx, gy, gyaw = env.sim.goal_spot()
-            assert ys - gy > -0.15                      # not towards the curb
+            assert ys - gy > -0.15                      # never towards the curb
             assert abs(math.degrees(wrap(yaws - gyaw))) < 60
             d.append(math.hypot(xs - gx, ys - gy))
         med.append(np.median(d))
@@ -294,9 +293,9 @@ def test_reeds_shepp_known_lengths():
 
 
 def test_reeds_shepp_is_the_cost_to_go():
-    """Bellman check on random poses: no short move of length eps lowers the distance by more than
-    eps, and some move lowers it by ~eps (= the distance is the true kinematic cost-to-go, so the
-    reward has no local optimum away from the goal)."""
+    """On random poses, no short move of length eps reduces the distance by more than eps, and some
+    move reduces it by about eps. So the distance really is the cost to reach the goal, and the reward
+    has no spot other than the goal where stopping pays off."""
     from signpark_learning.reeds_shepp import rs_distance
     r, eps, n = 3.95, 0.05, 1500
     rng = np.random.default_rng(0)
@@ -318,24 +317,24 @@ def test_reeds_shepp_is_the_cost_to_go():
 
 
 def test_rs_reward_punishes_near_misses():
-    """The her_v1-v3 trap: a car next to the goal but 0.3 m off sideways must look far from it."""
+    """A car right next to the goal but 0.3 m off sideways should still count as far away."""
     from signpark_learning.sim import goal_vector
     env = ParkingEnv(seed=0)
     sc = env.cfg.pos_scale
     goal = goal_vector(0.0, 0.0, 0.0, sc)
     inside = env.rs_to_goal(goal_vector(0.08, -0.1, math.radians(2), sc), goal)
     near_miss = env.rs_to_goal(goal_vector(0.0, 0.3, 0.0, sc), goal)
-    backed_out = env.rs_to_goal(goal_vector(-3.0, 0.0, 0.0, sc), goal)   # aligned, 3 m out of the spot
+    backed_out = env.rs_to_goal(goal_vector(-3.0, 0.0, 0.0, sc), goal)   # lined up, 3 m out
     assert inside == 0.0
-    assert near_miss > 1.0                     # Euclidean: 0.3 m
-    assert backed_out < near_miss + 3.0        # backing out to re-enter is not a big detour
+    assert near_miss > 1.0                     # straight-line distance would be 0.3 m
+    assert backed_out < near_miss + 3.0
     legacy = ParkingEnv(seed=0, reward_mode='highway')
     assert legacy.collision_penalty == 2.0 and legacy.success_reward == 1.0
 
 
 def test_rl_handoff_poses_are_free_and_in_training_range():
-    """The planner -> policy handoff (park_server 'rl_handoff') must be collision free and look like
-    the curriculum's level-2 starts the policies were trained on."""
+    """The rl_handoff pose must be reachable without hitting anything and look like the starts the
+    policy was trained on."""
     from signpark_learning.sim import to_spot_frame
     from signpark_navigation.maneuver import ParkGoal, rl_handoff_path
     env = ParkingEnv(cfg=SimConfig(randomize=False), seed=3)
@@ -349,13 +348,13 @@ def test_rl_handoff_poses_are_free_and_in_training_range():
         if geom != 'parallel':
             gx, gy, _ = to_spot_frame(ep.spot, *ep.goal)
             sx, sy, _ = to_spot_frame(ep.spot, hx, hy, hyaw)
-            assert math.isclose(gx - sx, 4.0, abs_tol=0.06) and abs(sy - gy) < 1e-6   # 4 m out, centered
+            assert math.isclose(gx - sx, 4.0, abs_tol=0.06) and abs(sy - gy) < 1e-6   # 4 m out, centred
             assert math.isclose(hyaw, ep.goal[2], abs_tol=1e-6)
 
 
 def test_lidar_spot_occupancy_matches_scenario():
-    """lot_map's lidar occupancy estimate (signpark_perception.occupancy), fed with the 2D sim's
-    Gazebo-equivalent scans from poses along the aisles, must match the scenario for every spot."""
+    """Driving the 2D sim's lidar down the aisle, the occupancy estimate should match the scenario
+    for every spot."""
     from signpark_gazebo.collision import ObstacleSet, car_polygon
     from signpark_gazebo.lot import load_layout, make_scenario
     from signpark_gazebo.world_gen import obstacles
@@ -379,8 +378,8 @@ def test_lidar_spot_occupancy_matches_scenario():
 
 
 def test_scenarios_do_not_depend_on_sign_images():
-    """Adding sign photos must not change a seed's signs or occupancy (all recorded results
-    E2/E3/E4 and the RL comparison use seeds 1-3 as generated with 3 placeholders per class)."""
+    """Adding sign photos must not change any seed's signs or occupancy, since all our recorded
+    results use seeds 1-3."""
     from signpark_gazebo.lot import load_layout, make_scenario
     expected = {
         1: 'P01:headX P02:back P03:headX P04:head P05:back P06:head P07:headX P08:headX P09:no_pX '

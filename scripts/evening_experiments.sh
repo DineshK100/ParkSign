@@ -1,8 +1,8 @@
 #!/bin/bash
-# Run after RL training: 2D RL evaluation, Gazebo RL-vs-planner comparison, E2 and E3.
+# Runs all the evaluations after training: 2D RL tests, RL vs. planner in Gazebo, then E2 and E3.
 #   bash scripts/evening_experiments.sh <train_pid> <run_name>
 # Everything is logged to results/evening/run.log; tables go to results/evening/*.txt.
-# (no set -u: the ROS setup scripts use unset variables)
+# (no set -u, the ROS setup scripts trip over it)
 cd "$(dirname "$0")/.."
 TRAIN_PID=${1:-}
 RUN=${2:-her_v7}
@@ -12,14 +12,14 @@ LOG=$OUT/run.log
 source setup.sh >/dev/null 2>&1
 log() { echo "[$(date '+%F %T')] $*" | tee -a $LOG; }
 
-# stop every Gazebo / ROS node of a session (bracketed patterns never match this script itself)
+# stop all Gazebo / ROS nodes (the [x] trick keeps pgrep from matching this script)
 gz_down() {
   local pats='ros2 launch signpark_gazeb[o]|ros2 launch signpark_navigatio[n]|gz si[m]|parameter_bridg[e]|static_transform_publishe[r]|lib/signpark_perception/lot_ma[p]|lib/signpark_learning/rl_nod[e]|lib/signpark_navigation/park_serve[r]|planner_serve[r]|map_serve[r]|lifecycle_manage[r]|lib/signpark_navigation/scan_rout[e]'
   local pids; pids=$(pgrep -f "$pats"); [ -n "$pids" ] && kill -INT $pids 2>/dev/null; sleep 6
   pids=$(pgrep -f "$pats"); [ -n "$pids" ] && kill -9 $pids 2>/dev/null; sleep 2
 }
 
-# Gazebo + navigation (park_server logging to $2) + lot_map (true signs, lidar occupancy) for seed $1
+# start Gazebo, navigation (logging to $2) and the lot map for seed $1
 gz_up() {
   local seed=$1 csv=$2
   ros2 launch signpark_gazebo sim.launch.py seed:=$seed gui:=false rviz:=false > $OUT/sim_$seed.log 2>&1 &
@@ -27,7 +27,7 @@ gz_up() {
   ros2 launch signpark_navigation navigation.launch.py seed:=$seed results_csv:=$csv > $OUT/nav_$seed.log 2>&1 &
   ros2 run signpark_perception lot_map --ros-args -p seed:=$seed -p reveal_signs:=true > $OUT/lot_$seed.log 2>&1 &
   sleep 20
-  # drive the aisle once: the lidar sees every spot (occupancy), as in the real pipeline
+  # drive the aisle once so the lidar has seen every spot
   timeout 300 ros2 run signpark_navigation scan_route >> $LOG 2>&1
   grep occupancy $OUT/lot_$seed.log | tail -1 | tee -a $LOG
 }
@@ -76,8 +76,7 @@ done
 cp $OUT/rl_eval_$(basename $MODEL .zip)_level3.txt $OUT/rl_eval_chosen_level3.txt
 
 # ---------------------------------------------------------------- 2. RL vs planner in Gazebo (seed 1)
-# Same aisle start for every method: 5 m before the spot entrance, inside the policy's training
-# start window (env.AISLE_WINDOW).
+# Every method starts from the same spot in the aisle, 5 m before the spot.
 CMP=results/rl_comparison.csv
 SPAWNS="P04:7.1:-0.5:0.0 P05:9.8:-0.5:0.0 L01:-0.25:-0.5:0.0 A02:25.6:-0.5:0.0"
 gz_down

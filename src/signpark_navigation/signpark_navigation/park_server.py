@@ -1,14 +1,12 @@
 """Park action server (/signpark/park).
 
-Goal: spot_id + method ("planner" | "rl" | "rl_handoff") + ignore_sign (sign-blind baseline for E3).
-  planner:    Nav2 Smac Hybrid-A* (Reeds-Shepp) -> segment-wise pure pursuit -> final alignment
-  rl:         hands the goal to the RL policy node (/signpark/rl_command) and supervises it
-              (standalone learned parking from wherever the car is: method B)
-  rl_handoff: the planner drives to a pose close to the spot (maneuver.rl_handoff_path), then the RL
-              policy parks from there. A stop-gap while the standalone policy cannot yet park from
-              aisle starts; logged under its own method name so it is never mixed up with "rl".
-Both methods are measured the same way (odometry + exact collision check against the lot
-geometry) and every trial is appended to results/park_trials.csv.
+A goal names a spot, a method and whether to ignore the sign (the sign-blind baseline):
+  planner     Hybrid-A* path, followed one segment at a time, then a final alignment in the spot
+  rl          the RL policy node drives the whole way; we just supervise it
+  rl_handoff  the planner gets the car close to the spot, then the RL policy parks it
+
+Every method is scored the same way (odometry plus a collision check against the lot), and each
+attempt is appended to results/park_trials.csv.
 """
 import csv
 import json
@@ -58,17 +56,17 @@ class ParkServer(Node):
         self.lot = load_scenario(os.path.join(sdir, 'scenario.yaml'))
         self.pos_tol = p('position_tolerance', 0.25).value
         self.yaw_tol = p('heading_tolerance_deg', 5.0).value
-        self.rl_timeout = p('rl_timeout', 90.0).value   # wall s; Gazebo runs at ~0.7x real time here (training episodes: 40 s sim)
-        self.handoff_distance = p('rl_handoff_distance', 4.0).value  # m out of the spot (rl_handoff)
+        self.rl_timeout = p('rl_timeout', 90.0).value   # wall-clock s (Gazebo runs slower than real time)
+        self.handoff_distance = p('rl_handoff_distance', 4.0).value  # m in front of the spot
         self.handoff_parallel = p('rl_handoff_parallel_length', 3.0).value  # m along the exit path
-        self.approach = p('straight_approach', 2.5).value   # m, 0 disables the staging pose
-        self.max_replans = p('max_replans', 4).value         # replan at each cusp
-        self.reverse_gain = p('reverse_steer_gain', 1.0).value  # >1 compensates weak reverse steering
-        self.max_corrections = p('max_corrections', 2).value  # replans when the *position* is off
+        self.approach = p('straight_approach', 2.5).value   # m, 0 turns the staging pose off
+        self.max_replans = p('max_replans', 4).value
+        self.reverse_gain = p('reverse_steer_gain', 1.0).value
+        self.max_corrections = p('max_corrections', 2).value
         p('align_step', 0.3)            # m per heading-fix move
-        p('align_heading_deg', 1.5)     # heading fix stops below this error
+        p('align_heading_deg', 1.5)     # good enough below this
         p('align_max_moves', 8)
-        p('reposition_lead', 8.0)       # m: the spot is this far ahead after a repositioning move
+        p('reposition_lead', 8.0)       # m, see reposition()
         self.csv_path = os.path.expanduser(p('results_csv', 'results/park_trials.csv').value)
         self.car = load_car()
         self.obs = ObstacleSet(obstacles(self.lot))
@@ -203,12 +201,11 @@ class ParkServer(Node):
         if cls == 'unknown':
             return fail('sign of this spot has not been read yet')
         if cls == 'no_parking':
-            # logged as a trial: refusing is the sign-compliant outcome (E3 counts it)
+            # still logged, refusing is the right answer here
             res.sign_class_used = cls
             self.log_csv(req, spot, res, spot.sign_class == 'no_parking', refused=True)
             return fail('spot is marked NO PARKING')
-        # occupancy as perceived (lot_map: lidar by default); the scenario's ground truth only
-        # decides which spots run_trials tries
+        # use what the lidar saw, not the scenario file
         if known is not None and known.occupancy_known and known.occupied:
             return fail('spot is occupied (lidar)')
         goal = park_goal(spot, cls, self.car)
@@ -262,16 +259,16 @@ class ParkServer(Node):
         return res
 
     def run_planner(self, gh, goal, account, staging=True, finish=True):
-        """staging=False: plan straight to `goal`; finish=False: stop after the planned path (no
-        position corrections, no final alignment) - both used to drive to the rl_handoff pose."""
+        """Drive to `goal` with the planner. The hand-off uses staging=False (no staging pose) and
+        finish=False (stop after the path, no corrections or alignment)."""
         fb = Park.Feedback()
         fb.phase = 'planning'
         gh.publish_feedback(fb)
-        # Perpendicular / angled spots: plan to a staging pose in front of the spot and finish
-        # with a straight move in, like a human driver (much more precise than ending on an arc).
+        # For perpendicular and angled spots, plan to a point in front of the spot and drive the
+        # last bit straight in. Ending on a straight line is much more precise than ending on an arc.
         straight, target = None, goal
         if staging and self.approach > 0 and goal.geometry != 'parallel':
-            d = -1.0 if goal.sign_class == 'back_in' else 1.0   # +1: drive in forwards, -1: reverse in
+            d = -1.0 if goal.sign_class == 'back_in' else 1.0
             ux, uy = math.cos(goal.yaw), math.sin(goal.yaw)
             target = ParkGoal(goal.x - d * self.approach * ux, goal.y - d * self.approach * uy, goal.yaw,
                               goal.sign_class, goal.description, goal.geometry)
@@ -287,9 +284,8 @@ class ParkServer(Node):
                 straight, target = None, goal
                 path, msg = self.plan(target)
             if path is None and attempt == 0:
-                # e.g. right after the scan drive: the car is at the far end of the aisle, facing away,
-                # and one search (turn around + drive back + maneuver) exceeds the planner's budget.
-                # Drive straight along the aisle until the spot is a little ahead, then plan again.
+                # Typically right after the scan drive: from the far end of the aisle the search
+                # runs out of iterations. Back up along the aisle and try again from closer.
                 moved, rmsg = self.reposition(gh, goal, account)
                 if moved:
                     target, straight = first_target, first_straight
@@ -300,7 +296,7 @@ class ParkServer(Node):
                 elif rmsg:
                     self.get_logger().info(f'reposition not possible: {rmsg}')
             if path is None:
-                if corrections:  # a correction could not be planned: keep what we have
+                if corrections:  # couldn't plan a correction, keep what we have
                     break
                 return False, msg
             full = np.vstack([path, straight]) if straight is not None else path
@@ -308,7 +304,7 @@ class ParkServer(Node):
             segs = split_segments(full)
             last = len(segs) == 1 or attempt >= self.max_replans + corrections * 3
             self.get_logger().info(f'plan {attempt}: {len(full)} poses, {len(segs)} segment(s)')
-            # Follow only up to the next cusp, then replan from where the car really is.
+            # Follow up to the next direction change, then replan from where the car actually is.
             for pts, direction in (segs if last else segs[:1]):
                 ok, msg = self.follow(gh, pts, direction, seg_count, goal, account, fb)
                 if not ok:
@@ -319,13 +315,12 @@ class ParkServer(Node):
             if not finish:
                 return True, ''
             x, y, yaw, _ = self.odom
-            # Heading alone is fixed in the spot by align(); replan only when the position is off
-            # (lateral error, which the in-spot moves cannot remove) or the heading is far off.
+            # align() can fix the heading in place, but not a sideways offset. Replan if that's off.
             lateral = abs(-(goal.x - x) * math.sin(goal.yaw) + (goal.y - y) * math.cos(goal.yaw))
             if (lateral <= 0.6 * self.pos_tol and heading_error_deg(yaw, goal.yaw) <= 20.0) \
                     or corrections >= self.max_corrections:
                 break
-            # Too far off: like a driver, pull out a little and try again (planned from here).
+            # Too far off: pull out a bit and try again.
             corrections += 1
             straight, target = None, goal
             self.get_logger().info(f'correction {corrections}: replanning from the current pose')
@@ -358,14 +353,13 @@ class ParkServer(Node):
         return True, ''
 
     def reposition(self, gh, goal, account):
-        """Fallback when no path is found from the current pose: drive straight along the car's
-        heading (forwards or in reverse) until the spot is `reposition_lead` m ahead, the start
-        situation every parking trial begins from, so the planner gets a short search.
-        Collision-checked first; driven in chunks so no segment hits the follower's timeout."""
+        """When nothing can be planned from here, drive straight (forwards or back) until the spot
+        is `reposition_lead` m ahead, which is where parking normally starts from. The move is
+        collision-checked first and driven in chunks so no segment hits the follower timeout."""
         lead = self.get_parameter('reposition_lead').value
         x, y, yaw, _ = self.odom
         c, s = math.cos(yaw), math.sin(yaw)
-        d = (goal.x - x) * c + (goal.y - y) * s - lead      # >0: drive forwards, <0: back up
+        d = (goal.x - x) * c + (goal.y - y) * s - lead      # > 0 forwards, < 0 backwards
         if abs(d) < 1.0:
             return False, f'already {lead:.0f} m before the spot'
         direction = 1 if d > 0 else -1
@@ -392,7 +386,7 @@ class ParkServer(Node):
         return (goal.x - x) * math.cos(goal.yaw) + (goal.y - y) * math.sin(goal.yaw)
 
     def _move_is_free(self, direction, steer, dist):
-        """Kinematic look-ahead: does a move of `dist` m with this steer stay collision free?"""
+        """Would driving `dist` m with this steering angle stay clear of everything?"""
         x, y, yaw, _ = self.odom
         L, ds = self.car.wheelbase, 0.05
         for _ in range(int(dist / ds) + 1):
@@ -404,11 +398,8 @@ class ParkServer(Node):
         return True
 
     def align(self, gh, goal, account):
-        """Final alignment, as a driver would do it in the spot:
-        1. heading: short forward/reverse moves with the wheels turned toward the goal heading
-           (heading changes by ds * tan(steer) / wheelbase, the position hardly moves);
-        2. position: a slow straight move along the goal heading.
-        Closed loop on odometry; every move is collision-checked against the lot first."""
+        """Tidy up inside the spot: a few short forward/backward moves with the wheels turned to fix
+        the heading, then a slow straight move to fix the position. Each move is collision-checked."""
         fb = Park.Feedback()
         fb.phase = 'aligning'
         gh.publish_feedback(fb)
@@ -420,7 +411,7 @@ class ParkServer(Node):
             if abs(math.degrees(err)) <= yaw_done or gh.is_cancel_requested:
                 break
             along = self._along(goal)
-            first = 1 if along >= 0 else -1          # move toward the goal first, so we stay centered
+            first = 1 if along >= 0 else -1          # move towards the goal first to stay centred
             moved = False
             for d in (first, -first):
                 steer = d * max(-max_steer, min(max_steer, 4.0 * err))
@@ -443,7 +434,7 @@ class ParkServer(Node):
             if not moved:
                 self.get_logger().info('align: no collision-free move left for the heading fix')
                 break
-        # straight move along the goal heading to fix the remaining along-spot error
+        # then a straight move to fix how far in we are
         t_end = time.time() + 8.0
         while time.time() < t_end and not gh.is_cancel_requested:
             x, y, yaw, _ = self.odom
@@ -466,7 +457,7 @@ class ParkServer(Node):
                                parallel_length=self.handoff_parallel)
         blocked = [q for q in path[5:] if self.obs.collides(car_polygon(self.car, *q))]
         if blocked:
-            # never seen with the default distances; plain RL from here is the honest fallback
+            # hasn't happened with the default distances; just let the policy drive from here
             self.get_logger().warn('rl_handoff: handoff path blocked, running the policy from here')
             return self.run_rl(gh, spot, goal, account)
         hx, hy, hyaw = path[-1]

@@ -1,16 +1,11 @@
-"""2D parking simulator for RL (plain numpy, no ROS, no Gymnasium).
+"""Small 2D parking simulator used for RL training (numpy only, no ROS).
 
-Built from the same sources as the Gazebo world so the geometry never drifts apart:
-  car:        signpark_description.car.load_car()     (wheelbase, steering limit, footprint)
-  obstacles:  signpark_gazebo.world_gen.obstacles()   (walls, curb, sign posts, parked cars)
-  collisions: signpark_gazebo.collision               (exact footprint vs. rectangles)
-  goal pose:  signpark_navigation.maneuver.park_goal() (sign class -> base_link goal pose)
+It reuses the Gazebo world's car, obstacles, collision check and goal poses, so the two can't
+drift apart. The policy sees everything in the target spot's frame (origin at the spot centre,
+x pointing into the spot), which lets one policy handle every spot.
 
-Everything the policy sees is expressed in the *spot frame*: origin at the target spot's
-center, x axis = the spot's "into the spot" heading. One policy then works for every spot.
-
-The pieces the ROS node needs at deploy time (observation layout, lidar sector reduction,
-action -> command conversion) live here too, so training and deployment use the same code.
+The ROS node imports the observation, lidar and action helpers from here as well, so training and
+deployment build their inputs the same way.
 """
 from __future__ import annotations
 
@@ -27,11 +22,9 @@ from signpark_gazebo.lot import Lot, Spot, load_layout
 from signpark_gazebo.world_gen import obstacles
 from signpark_navigation.maneuver import park_goal, wrap
 
-# Obstacle kinds the lidar can see. The lidar is 1.35 m above the ground: it sees walls (2 m),
-# parked cars (0.2-1.5 m) and sign poles, but NOT the 0.15 m curb behind the parallel spots.
+# The lidar sits 1.35 m up, so it sees walls, parked cars and sign posts but not the 0.15 m curb.
 LIDAR_VISIBLE = ('wall', 'car', 'post')
-# Gazebo's lidar hits the pole *visual* (radius 0.04 m, world_gen._sign_post); obstacles() models the
-# post as a 0.12 m box (the collision cylinder). The lidar map uses the visual size.
+# Gazebo's lidar sees the thin visual pole, not the 0.12 m collision box, so use the visual size here.
 LIDAR_POST_SIZE = 0.08
 
 GEOMETRY_CLASSES = {'perpendicular': ('head_in', 'back_in'), 'parallel': ('parallel',), 'angled': ('angled',)}
@@ -50,21 +43,20 @@ class SimConfig:
     accel_max: float = 1.0           # m/s^2 commanded by the policy (Gazebo plugin allows 1.5)
     steer_rate: float = 1.5          # rad/s steering slew rate
     n_rays: int = 36                 # lidar sectors in the observation
-    # The 2D sim casts Gazebo's exact beam pattern (car.yaml lidar.samples over -3.14159..3.14159) and
-    # reduces it with scan_to_sectors(), like the ROS node does with the real /scan. With fewer rays
-    # the thin (0.12 m) sign poles were missed between rays while Gazebo's 1-degree beams caught them.
+    # Same beam pattern as the Gazebo lidar, reduced with scan_to_sectors() like the real /scan.
+    # With fewer rays the thin sign posts slipped between beams.
     lidar_angle_min: float = -3.14159
     lidar_angle_max: float = 3.14159
-    ray_max: float = 10.0            # m, lidar readings are clipped here (and normalized by it)
-    pos_scale: float = 10.0          # m, pose normalization in the goal vectors
-    # success = within tolerance and (almost) stopped. Slightly tighter than park_server's
-    # 0.25 m / 5 deg so a policy that succeeds here has margin in Gazebo.
+    ray_max: float = 10.0            # m, lidar range (also the normalisation)
+    pos_scale: float = 10.0          # m, normalisation of the goal vectors
+    # Success: inside the tolerance and nearly stopped. A bit stricter than park_server
+    # (0.25 m / 5 deg) to leave some margin in Gazebo.
     pos_tol: float = 0.20
     yaw_tol_deg: float = 4.0
     stop_speed: float = 0.15
-    max_steps: int = 400             # 40 s (park_server's rl_timeout is 60 s)
-    occupancy: tuple = (0.2, 0.7)    # neighbor occupancy probability, sampled per episode
-    # domain randomization (applied when randomize=True)
+    max_steps: int = 400             # 40 s
+    occupancy: tuple = (0.2, 0.7)    # chance a neighbouring spot is taken, drawn per episode
+    # domain randomisation
     randomize: bool = True
     steer_gain: tuple = (0.92, 1.05)       # achieved / commanded curvature
     steer_rate_range: tuple = (1.0, 2.0)   # rad/s
@@ -72,7 +64,7 @@ class SimConfig:
     max_delay_steps: int = 1               # action delay 0..N policy steps
     lidar_noise: float = 0.03              # m (std)
     lidar_dropout: float = 0.01            # fraction of sectors reading ray_max
-    pose_noise: tuple = (0.01, math.radians(0.3))  # m, rad (std); Gazebo odom is ground truth
+    pose_noise: tuple = (0.01, math.radians(0.3))  # m, rad (std)
     car_jitter: tuple = (0.3, 0.25, math.radians(4.0))  # parked cars: along, across (m), yaw (rad)
 
 
@@ -87,13 +79,13 @@ class CarState:
 
 @dataclass
 class Episode:
-    """Everything that is fixed for one episode."""
+    """What stays fixed during one episode."""
     lot: Lot
     spot: Spot
     sign_class: str
     goal: np.ndarray                 # (x, y, yaw) of base_link, map frame
     obs_set: ObstacleSet             # for collisions (includes the curb)
-    segments: np.ndarray             # (M, 4) lidar-visible obstacle edges x0, y0, x1, y1
+    segments: np.ndarray             # (M, 4) obstacle edges the lidar can see
     steer_gain: float = 1.0
     steer_rate: float = 1.5
     accel_scale: float = 1.0
@@ -160,7 +152,7 @@ def cast_rays(ox, oy, angles, segments, max_range):
 
 
 def scan_to_sectors(ranges, angle_min, angle_increment, n_rays, max_range, range_min=0.3):
-    """Real LaserScan -> the same n_rays sector minima the 2D sim produces (used by the ROS node)."""
+    """Reduce a real LaserScan to the same sector minima the 2D sim produces."""
     r = np.asarray(ranges, dtype=np.float64)
     r = np.where(np.isfinite(r) & (r >= range_min), r, max_range)
     ang = wrap_array(angle_min + np.arange(len(r)) * angle_increment)
@@ -179,7 +171,7 @@ def wrap_array(a):
 # ---------------------------------------------------------------------------
 
 class ParkingSim:
-    """Kinematic bicycle car in the SignPark lot. Pure simulation; reward lives in env.py."""
+    """Kinematic bicycle model of the car in our lot. The reward is in env.py."""
 
     def __init__(self, cfg: SimConfig | None = None, car: CarParams | None = None, layout: Lot | None = None):
         self.cfg = cfg or SimConfig()
@@ -223,8 +215,7 @@ class ParkingSim:
         return self.episode_for(lot, spot.id, sign_class, randomize=cfg.randomize)
 
     def episode_for(self, lot: Lot, spot_id: str, sign_class: str, randomize: bool = False) -> Episode:
-        """Episode for a given lot (e.g. a Gazebo scenario loaded with load_scenario) - used by the
-        ROS node at deploy time and by the Gazebo lidar check. The lot is used as is (no copy)."""
+        """Episode for a specific lot, e.g. a Gazebo scenario. Used by the ROS node and check_lidar."""
         cfg, rng = self.cfg, self.rng
         spot = lot.spot(spot_id)
         spot.sign_class = sign_class
@@ -267,8 +258,7 @@ class ParkingSim:
         return self.ep.obs_set.collides(car_polygon(self.car, x, y, yaw))
 
     def step(self, action) -> bool:
-        """Apply action (accel, steer) in [-1, 1]^2 for one policy step.
-        Returns True if the car hit something (the car is then put back and stopped)."""
+        """One policy step. Returns True on a collision (the car is then put back and stopped)."""
         cfg, ep, st, car = self.cfg, self.ep, self.state, self.car
         action = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
         if ep.delay:
@@ -279,14 +269,13 @@ class ParkingSim:
         h = cfg.dt / cfg.substeps
         prev = (st.x, st.y, st.yaw)
         for _ in range(cfg.substeps):
-            # speed: commanded speed integrates the policy's acceleration (this is what the ROS node
-            # sends as cmd_vel.linear.x; the Ackermann plugin follows it with its own accel limit)
+            # the policy commands acceleration; we integrate it into the speed sent on /cmd_vel
             self.cmd_v = float(np.clip(self.cmd_v + accel * h, -cfg.v_max_reverse, cfg.v_max))
             st.v = self.cmd_v
             ds = float(np.clip(steer_target - st.steer, -ep.steer_rate * h, ep.steer_rate * h))
             st.steer = float(np.clip(st.steer + ds, -car.max_steer, car.max_steer))
             kappa = ep.steer_gain * math.tan(st.steer) / car.wheelbase
-            # exact integration of a constant-curvature arc over the substep
+            # drive along an exact arc for this substep
             d = st.v * h
             if abs(kappa) < 1e-6:
                 st.x += d * math.cos(st.yaw)
@@ -305,7 +294,7 @@ class ParkingSim:
     # -- sensing --------------------------------------------------------------------
 
     def lidar(self, x=None, y=None, yaw=None, noise=True) -> np.ndarray:
-        """n_rays sector minima (m) of the simulated 360-beam scan (same reduction as the real /scan)."""
+        """Simulated lidar, reduced to n_rays sector minima (m)."""
         cfg, st = self.cfg, self.state
         x = st.x if x is None else x
         y = st.y if y is None else y
@@ -320,7 +309,7 @@ class ParkingSim:
         return np.clip(d, 0.0, cfg.ray_max)
 
     def pose_spot(self, noise=True):
-        """Car pose in the spot frame (with odometry noise when randomizing)."""
+        """Car pose in the spot frame, with a little odometry noise when randomising."""
         st, cfg = self.state, self.cfg
         x, y, yaw = st.x, st.y, st.yaw
         if noise and cfg.randomize:
@@ -334,13 +323,13 @@ class ParkingSim:
         return to_spot_frame(self.ep.spot, *g)
 
     def errors(self):
-        """(position error m, heading error deg) of base_link vs. the goal - same as park_server."""
+        """Position (m) and heading (deg) error, measured like park_server does."""
         st, g = self.state, self.ep.goal
         return math.hypot(st.x - g[0], st.y - g[1]), abs(math.degrees(wrap(st.yaw - g[2])))
 
 
 def build_observation(cfg: SimConfig, car: CarParams, pose_spot, goal_spot, v, steer, rays):
-    """The policy's observation dict. Shared by env.py (training) and the ROS node (deployment)."""
+    """The policy's observation dict, used by both env.py and the ROS node."""
     return {
         'observation': np.concatenate([
             np.array([v / cfg.v_max, steer / car.max_steer], dtype=np.float32),
@@ -352,8 +341,8 @@ def build_observation(cfg: SimConfig, car: CarParams, pose_spot, goal_spot, v, s
 
 
 def action_to_command(action, cmd_v, steer, cfg: SimConfig, car: CarParams, dt=None, steer_rate=None):
-    """Deployment helper: policy action -> (new commanded speed, new steering angle), mirroring
-    ParkingSim.step() without the randomization. Convert with tracker.to_twist() for /cmd_vel."""
+    """Turn a policy action into (speed, steering) the same way ParkingSim.step() does, minus the
+    randomisation. tracker.to_twist() converts the result to a /cmd_vel message."""
     dt = dt or cfg.dt
     steer_rate = steer_rate or cfg.steer_rate
     a = np.clip(np.asarray(action, dtype=np.float64), -1, 1)

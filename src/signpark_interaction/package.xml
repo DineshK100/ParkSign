@@ -3,7 +3,7 @@
 <package format="3">
   <name>signpark_interaction</name>
   <version>0.1.0</version>
-  <description>Typed parking commands: a local LLM (Ollama) turns a request into a spot, the park action parks.</description>
+  <description>Typed parking requests: a local model (Ollama) reads them, the chooser picks a legal spot, the park action parks.</description>
   <maintainer email="drkarnat@ncsu.edu">Dinesh Karnati</maintainer>
   <maintainer email="pthapa4@ncsu.edu">Pratik Thapa</maintainer>
   <license>MIT</license>

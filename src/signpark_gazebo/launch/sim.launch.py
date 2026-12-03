@@ -1,9 +1,9 @@
-"""Gazebo parking lot + Ackermann car + ROS bridge.
+"""Gazebo parking lot, the car and the ROS bridge.
 
     ros2 launch signpark_gazebo sim.launch.py seed:=3 gui:=true rviz:=true
 
-A new scenario (sign classes, sign photos, parked cars) is generated from `seed`
-into ~/.ros/signpark/scenario_<seed>/ each launch.
+Each launch writes the scenario for `seed` (signs, photos, parked cars) to
+~/.ros/signpark/scenario_<seed>/.
 """
 import math
 import os
@@ -43,7 +43,7 @@ def _setup(context):
                                '--frame-id', parent, '--child-frame-id', child],
                     parameters=[{'use_sim_time': True}])
 
-    # gz OdometryPublisher reports the world pose (ground truth), so map == odom.
+    # Gazebo's odometry is the true world pose, so map and odom are the same frame.
     actions += [
         static_tf('map_to_odom', 'map', 'odom', (0, 0, 0), (0, 0, 0)),
         static_tf('base_to_lidar', 'base_link', 'lidar_link', car.lidar['xyz'], (0, 0, 0)),

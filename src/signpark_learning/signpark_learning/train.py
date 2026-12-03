@@ -1,18 +1,16 @@
 """Train the parking policy (SAC + HER) in the 2D environment.
 
-    ros2 run signpark_learning train --name her_v1 --steps 2000000
-    ros2 run signpark_learning train --name sac_check --algo sac --steps 200000 --max-level 0   # sanity check
+    ros2 run signpark_learning train --name her_v7 --steps 1000000 --level-patience 150000 --save-buffer
+    ros2 run signpark_learning train --name sac_check --algo sac --steps 200000 --max-level 0   # quick check
     tensorboard --logdir src/signpark_learning/policies/tb
 
-The curriculum starts next to the goal (level 0) and moves the start pose further out once the
-success rate at the current level reaches --promote-at (level 3 = aisle start, as in deployment).
-Every --eval-every steps the policy is evaluated deterministically at level 3 on fixed seeds;
-the best one is saved as <out>/best.zip, the last one as <out>/final.zip.
+The curriculum starts next to the goal and moves the start further out once the success rate at the
+current level reaches --promote-at, or after --level-patience steps. Level 3 is an aisle start, like
+in deployment. Every --eval-every steps the policy is tested at level 3 on fixed seeds; the best one
+is kept as <out>/best.zip and the last as <out>/final.zip.
 
-Interrupted runs (e.g. Colab time limits): every checkpoint also writes <out>/state.json (step,
-curriculum level, model and - with --save-buffer - replay buffer path). Restart the same command with
-`--resume auto` to continue exactly there (no buffer refill, same level, best score kept).
-Runs without ROS: only the pure-Python signpark_* packages are needed on PYTHONPATH (see colab/).
+Each checkpoint also writes <out>/state.json, so a stopped run can carry on with `--resume auto`
+(same level, same best score, and the replay buffer too if --save-buffer was on).
 """
 from __future__ import annotations
 
@@ -129,8 +127,8 @@ def main(argv=None):
         kw.update(replay_buffer_class=HerReplayBuffer,
                   replay_buffer_kwargs=dict(n_sampled_goal=args.n_sampled_goal, goal_selection_strategy='future'))
     if args.resume:
-        # Resume only with the reward the model was trained on: swapping the reward under a trained critic
-        # broke her_v5 (all its value estimates were for the old reward at once; the policy froze).
+        # Don't resume with a different reward: the critic's values all belong to the old one, and
+        # when we tried it the policy just froze.
         model = SAC.load(args.resume, env=env, device=device, tensorboard_log=kw['tensorboard_log'])
         buf = (resume_state or {}).get('buffer')
         if buf and os.path.exists(buf):
@@ -138,15 +136,15 @@ def main(argv=None):
             model.learning_starts = model.num_timesteps
             print(f'replay buffer restored ({model.replay_buffer.size()} transitions)', flush=True)
         else:
-            # The replay buffer is not saved with the model: refill it before updating again, otherwise
-            # thousands of updates run on a few hundred fresh samples.
+            # No saved buffer: refill it before training again, or the first updates all reuse a
+            # handful of samples.
             model.learning_starts = model.num_timesteps + args.learning_starts
-        model.gamma = args.gamma   # the saved model keeps its own; the reward may have changed since
+        model.gamma = args.gamma   # the loaded model would otherwise keep its old value
     else:
         model = SAC('MultiInputPolicy', env, **kw)
 
     from signpark_learning.sim import SimConfig
-    # evaluation uses the same randomization as training (on fixed seeds, so checkpoints compare)
+    # evaluate with the training randomisation, on fixed seeds so checkpoints are comparable
     env_kwargs = dict(cfg=SimConfig(randomize=not args.no_randomize))
 
     class Curriculum(BaseCallback):
@@ -161,13 +159,13 @@ def main(argv=None):
             if resume_state is not None and os.path.exists(os.path.join(out, 'best.json')):
                 with open(os.path.join(out, 'best.json')) as f:
                     a = json.load(f)['summary']['all']
-                self.best = a['success'] - 0.5 * a['collision']   # don't overwrite best.zip with worse
+                self.best = a['success'] - 0.5 * a['collision']
             self.next_eval = args.eval_every
             self.next_ckpt = args.checkpoint_every
             self.t0 = time.time()
 
         def _on_training_start(self):
-            # on --resume num_timesteps starts at the checkpoint's count, not 0
+            # after a resume num_timesteps continues from the checkpoint
             self.next_eval = self.num_timesteps + args.eval_every
             self.next_ckpt = self.num_timesteps + args.checkpoint_every
             self.level_start = (resume_state or {}).get('level_start', self.num_timesteps)
@@ -182,7 +180,7 @@ def main(argv=None):
                 self.logger.record_mean('park/success', float(st['success']))
                 self.logger.record_mean('park/collisions', float(st['collisions']))
                 self.logger.record_mean('park/gear_changes', float(st['gear_changes']))
-                # a policy that has learned to freeze shows up here first (her_v5)
+                # a policy that freezes in place shows up here first
                 self.logger.record_mean('park/path_length', float(st['path_length']))
                 self.logger.record_mean(f'park_{st["geometry"]}/success', float(st['success']))
                 self.logger.record_mean(f'park_level{st["level"]}/success', float(st['success']))
@@ -215,7 +213,7 @@ def main(argv=None):
                 st['buffer'] = os.path.join(out, 'replay_buffer.pkl')
                 tmp = st['buffer'] + '.tmp.pkl'
                 self.model.save_replay_buffer(tmp)
-                os.replace(tmp, st['buffer'])       # never leave a half-written buffer behind
+                os.replace(tmp, st['buffer'])       # atomic, so a crash can't leave half a buffer
             with open(state_path + '.tmp', 'w') as f:
                 json.dump(st, f, indent=2)
             os.replace(state_path + '.tmp', state_path)
@@ -240,7 +238,7 @@ def main(argv=None):
 
     cb = Curriculum()
     try:
-        # --steps: steps to add; with --resume auto the run's total (re-run the same command)
+        # with --resume auto, --steps is the total for the run, so the same command can be re-run
         steps = max(0, args.steps - model.num_timesteps) if resume_state else args.steps
         model.learn(total_timesteps=steps, callback=cb, tb_log_name=args.name,
                     reset_num_timesteps=not args.resume)

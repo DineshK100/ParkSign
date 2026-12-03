@@ -1,4 +1,4 @@
-"""Rectangle collision checks (separating axis theorem) for the car footprint vs. lot obstacles."""
+"""Collision checks between the car's footprint and the lot's obstacles (separating axis test)."""
 import math
 
 import numpy as np
@@ -26,7 +26,7 @@ def polygons_overlap(a: np.ndarray, b: np.ndarray) -> bool:
 
 
 def car_polygon(car, x, y, yaw, padding=0.0):
-    """Car footprint corners in the map frame for base_link pose (x, y, yaw)."""
+    """The car's corners in the map frame when base_link is at (x, y, yaw)."""
     c, s = math.cos(yaw), math.sin(yaw)
     return np.array([(x + c * px - s * py, y + s * px + c * py) for px, py in car.footprint(padding)])
 

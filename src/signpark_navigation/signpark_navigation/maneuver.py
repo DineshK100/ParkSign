@@ -1,4 +1,4 @@
-"""Maneuver mapping: (spot, sign class) -> goal pose of base_link (rear axle) and required heading."""
+"""What each sign means for the car: where to stop and which way to face."""
 import math
 from dataclasses import dataclass
 
@@ -20,13 +20,12 @@ def wrap(a):
 
 
 def default_class(geometry: str) -> str:
-    """What a sign-blind system does: the 'natural' maneuver for the geometry (E3 baseline)."""
+    """What a sign-blind car would do: the obvious maneuver for the spot's shape (E3 baseline)."""
     return {'perpendicular': 'head_in', 'parallel': 'parallel', 'angled': 'angled'}[geometry]
 
 
 def park_goal(spot, sign_class: str, car) -> ParkGoal:
-    """spot: anything with cx, cy, yaw (into-spot heading) and geometry.
-    The car's geometric center is placed on the spot center."""
+    """Goal pose for a spot and sign. The middle of the car ends up on the middle of the spot."""
     if sign_class not in PARKABLE:
         raise ValueError(f'cannot park in a spot marked {sign_class!r}')
     yaw = spot.yaw + (math.pi if sign_class == 'back_in' else 0.0)
@@ -48,23 +47,18 @@ def heading_error_deg(yaw, goal_yaw):
 
 
 def complies(final_yaw, spot, sign_class, tol_deg=30.0) -> bool:
-    """Did the car end in the orientation the sign requires (e.g. nose out for back-in)?"""
+    """Is the car facing the way the sign asks (e.g. nose out for back-in)?"""
     req = wrap(spot.yaw + (math.pi if sign_class == 'back_in' else 0.0))
     return heading_error_deg(final_yaw, req) <= tol_deg
 
 
 def rl_handoff_path(spot, goal: ParkGoal, car, distance=4.0, parallel_length=3.0, ds=0.05):
-    """Where the planner hands over to the RL policy in the 'rl_handoff' method, and the straight /
-    exit path from the goal to it (for a collision check). Matches the RL training curriculum's
-    level-2 starts (signpark_learning/env.py), which the level-2 policies park from reliably:
-      perpendicular / angled: backed straight out of the spot by `distance` m, goal heading
-      parallel: `parallel_length` m along an exit path (short reverse, forward arc towards the
-                aisle - on the left of the goal heading - and counter-steer).
-    2D check of her_v3/final.zip from these poses (30 per case): perpendicular / angled at 4 m 100%;
-    parallel 100% at 3.0 m but 77% at 3.5, 27% at 4.0 and 67% (33% collisions) at 6.5 m, where a
-    driver would start the reverse S. So for parallel the default hands over a car that is only
-    slightly pulled out of the spot: the planner does most of that maneuver.
-    Returns a list of (x, y, yaw) from the goal to the handoff pose (last element)."""
+    """Where the planner hands the car over to the RL policy in rl_handoff, plus the path from the
+    goal out to that point (so it can be collision-checked). These match the training starts the
+    policy handles well: backed straight out by `distance` m for perpendicular and angled spots, and
+    `parallel_length` m along an exit path for parallel ones. For parallel the policy was only
+    reliable close to the spot (100% at 3 m, much worse further out), so the planner does most of
+    that maneuver. Returns [(x, y, yaw)] ending at the hand-off pose."""
     if spot.geometry == 'parallel':
         k = 0.9 * car.max_steer
         plan = [(-1, 0.0, 0.5), (1, k, 2.5), (1, -k, 2.5), (1, 0.0, 3.0)]

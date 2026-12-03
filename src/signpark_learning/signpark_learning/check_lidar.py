@@ -1,11 +1,11 @@
-"""Compare the 2D sim's lidar with Gazebo's /scan at the same poses (sim-to-Gazebo check).
+"""Check that the 2D sim's lidar matches Gazebo's /scan at the same poses.
 
 Start the simulator first (same seed):
     ros2 launch signpark_gazebo sim.launch.py seed:=1 gui:=false rviz:=false
     ros2 run signpark_learning check_lidar --seed 1
 
-The car is teleported to a few poses near the spots; at each pose the real scan is reduced to
-the policy's 36 sectors (scan_to_sectors, as the ROS node will do) and compared with the 2D sim.
+The car is moved to a few poses near the spots. At each one the real scan is reduced to the
+policy's 36 sectors, like the ROS node does, and compared with what the 2D sim gives.
 """
 from __future__ import annotations
 
@@ -62,7 +62,7 @@ def main(argv=None):
         raise TimeoutError('no /scan - is the simulator running?')
 
     def odom_at(x, y, timeout=10.0):
-        """Wait until odometry shows the car at (x, y); returns (sim time, pose)."""
+        """Wait until odometry has the car at (x, y). Returns (sim time, pose)."""
         t0 = time.time()
         while time.time() - t0 < timeout:
             rclpy.spin_once(node, timeout_sec=0.1)
@@ -82,8 +82,8 @@ def main(argv=None):
         ep = sim.episode_for(lot, sid, cls)
         sim.ep = ep
         gx, gy, gyaw = ep.goal
-        # the goal pose and a pose in the aisle in front of the spot
-        poses = [tuple(ep.goal), (spot.cx - 3.0, 0.0, 0.0)]   # in the spot; aisle centre, heading east
+        # parked in the spot, and in the aisle in front of it
+        poses = [tuple(ep.goal), (spot.cx - 3.0, 0.0, 0.0)]
         for (x, y, yaw) in poses:
             if sim.collides(x, y, yaw):
                 print(f'{sid}: pose ({x:.1f}, {y:.1f}) collides in the 2D sim, skipped')

@@ -1,12 +1,12 @@
-"""E1: offline sign-classification evaluation (VLM vs. OCR).
+"""E1: how well the classifiers read signs, offline.
 
-Images are labeled by folder name:  <dir>/<class>/<anything>.{jpg,png}
-Crops saved by the sign reader in sim are labeled by file name: <spot>_<class>_<n>.png
+Photos are labelled by their folder: <dir>/<class>/<anything>.jpg. Crops saved by the sign reader
+are labelled by their file name: <spot>_<class>_<n>.png.
 
     ros2 run signpark_perception eval_signs --dir src/signpark_gazebo/signs --backends ollama ocr
     ros2 run signpark_perception eval_signs --crops ~/.ros/signpark/scenario_1/crops --backends ollama
 
-Writes a CSV of every prediction and prints accuracy + confusion matrix per backend.
+Writes every prediction to a CSV and prints accuracy and a confusion matrix per backend.
 """
 import argparse
 import csv
@@ -62,7 +62,7 @@ def main():
     print(f'{len(items)} images')
     rows = []
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-    fh = open(args.out, 'w', newline='')   # written row by row, so an interrupted run keeps its results
+    fh = open(args.out, 'w', newline='')   # row by row, so a stopped run keeps what it has
     w = None
     for b in args.backends:
         clf = make_classifier(b, **({'model': args.model} if args.model and b in ('ollama', 'claude') else {}))

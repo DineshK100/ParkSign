@@ -1,5 +1,5 @@
 #!/bin/bash
-# Scan drive: the car drives down the aisle once; the lidar marks every spot free / occupied.
+# Drive down the aisle once so the lidar can see which spots are free.
 cd "$(dirname "$0")/.."
 source setup.sh >/dev/null 2>&1
 ros2 run signpark_navigation scan_route

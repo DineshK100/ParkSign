@@ -25,7 +25,7 @@ setup(
     ] + sum((tree(d) for d in ['config'] if os.path.isdir(d)), []),
     install_requires=['setuptools'],
     zip_safe=True,
-    description='VLM sign reader, OCR baseline, lot map.',
+    description='VLM sign reader, OCR baseline, lidar occupancy and the lot map.',
     license='MIT',
     entry_points={'console_scripts': [
         'sign_reader = signpark_perception.sign_reader:main',

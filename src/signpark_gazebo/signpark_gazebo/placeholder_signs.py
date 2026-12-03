@@ -1,8 +1,7 @@
-"""Generate synthetic placeholder sign images (signs/<class>/synthetic_*.png).
+"""Draw simple placeholder signs (signs/<class>/synthetic_*.png).
 
-These only exist so the pipeline runs before the real photos are collected.
-Real photos dropped into signs/<class>/ automatically take precedence
-(see lot.find_sign_images) and are what E1 must be reported on.
+They're a fallback for when there are no real photos. Real photos in signs/<class>/ always take
+priority (see lot.find_sign_images).
 """
 import argparse
 import os

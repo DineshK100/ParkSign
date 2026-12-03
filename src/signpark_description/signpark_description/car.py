@@ -1,7 +1,7 @@
-"""Car parameters and Gazebo (SDF) model generation.
+"""Car parameters (from config/car.yaml) and the Gazebo model built from them.
 
-Everything that needs the car's geometry (Gazebo model, Nav2 footprint, path
-tracker, RL environment) imports it from here so the numbers never drift apart.
+Everything that needs the car's size (Gazebo, the Nav2 footprint, the tracker, the RL environment)
+reads it from here, so the numbers stay consistent.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ def _default_config_path() -> str:
     try:
         from ament_index_python.packages import get_package_share_directory
         return os.path.join(get_package_share_directory('signpark_description'), 'config', 'car.yaml')
-    except Exception:  # running from source (e.g. RL training without sourcing ROS)
+    except Exception:  # not installed, e.g. training without ROS sourced
         return os.path.join(os.path.dirname(__file__), '..', 'config', 'car.yaml')
 
 
@@ -45,11 +45,11 @@ class CarParams:
 
     @property
     def center_offset(self) -> float:
-        """Distance from base_link (rear axle) forward to the geometric center."""
+        """Distance from the rear axle (base_link) forward to the middle of the car."""
         return self.length / 2.0 - self.rear_overhang
 
     def footprint(self, padding: float = 0.0):
-        """Footprint polygon in base_link frame (counter-clockwise)."""
+        """Footprint corners in the base_link frame, counter-clockwise."""
         xr = -self.rear_overhang - padding
         xf = self.length - self.rear_overhang + padding
         hw = self.width / 2.0 + padding
@@ -138,7 +138,7 @@ def _camera(name, cam):
 
 
 def car_sdf(c: CarParams, color=(0.85, 0.15, 0.1)) -> str:
-    """Ackermann car as an SDF <model> string. Model frame = base_link (rear axle, ground)."""
+    """The car as an SDF <model>, with its origin at base_link (rear axle, on the ground)."""
     L, T = c.wheelbase, c.track
     body_len, body_w = c.length, c.width
     clearance = 0.2

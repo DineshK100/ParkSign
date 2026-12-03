@@ -1,15 +1,9 @@
-"""Vectorized Reeds-Shepp distance (length of the shortest forward/reverse path with a bounded
-turning radius, no obstacles).
+"""Reeds-Shepp distance: the length of the shortest path between two poses for a car that can
+drive forwards and backwards with a minimum turning radius (obstacles ignored).
 
-Used as the distance in the RL reward instead of a Euclidean pose distance: a car cannot move
-sideways, and for back-in, parallel and near-miss corrections the right path first moves *away*
-from the goal, which a Euclidean reward punishes (the policy learns to stop next to the goal).
-Along the optimal Reeds-Shepp path the distance shrinks by exactly the distance driven, so the
-reward has no such traps (obstacles aside). Same car model as Nav2's Smac Hybrid-A* planner.
-
-Formulas: Reeds & Shepp (1990), as implemented in OMPL's ReedsSheppStateSpace (path families
-CSC, CCC, CCCC, CCSC, CCSCC with time-flip / reflection / backwards symmetries). Only the lengths
-are computed, for numpy arrays of relative poses at once.
+The RL reward uses it instead of a straight-line distance; see env.py for why. The formulas follow
+Reeds & Shepp (1990) as written in OMPL's ReedsSheppStateSpace. We only need the lengths, and we
+compute them for whole numpy arrays at once because HER asks for big batches.
 """
 from __future__ import annotations
 
@@ -22,7 +16,7 @@ _PI = np.pi
 
 
 def _mod2pi(x):
-    """Wrap to (-pi, pi] like OMPL's mod2pi."""
+    """Wrap an angle to (-pi, pi], same as OMPL's mod2pi."""
     v = np.fmod(x, 2 * _PI)
     v = np.where(v < -_PI, v + 2 * _PI, v)
     return np.where(v > _PI, v - 2 * _PI, v)
@@ -130,7 +124,7 @@ def _lprmslmrp(x, y, phi):
 
 
 def _four(f, x, y, phi):
-    """Base formula + time-flip, reflection and both (OMPL's 4 symmetric variants)."""
+    """A formula plus its time-flipped, reflected and flipped-and-reflected variants."""
     return np.minimum(np.minimum(f(x, y, phi), f(-x, y, -phi)),
                       np.minimum(f(x, -y, -phi), f(-x, -y, phi)))
 
@@ -138,7 +132,7 @@ def _four(f, x, y, phi):
 def rs_length_unit(x, y, phi):
     """Shortest Reeds-Shepp length for goal (x, y, phi) relative to the start, turning radius 1."""
     x, y, phi = (np.asarray(a, dtype=np.float64) for a in (x, y, phi))
-    xb = x * np.cos(phi) + y * np.sin(phi)      # 'backwards' variants of the CCC and CCSC families
+    xb = x * np.cos(phi) + y * np.sin(phi)      # for the backwards CCC and CCSC variants
     yb = x * np.sin(phi) - y * np.cos(phi)
     best = _four(_lpsplp, x, y, phi)                                   # CSC
     for f, args in ((_lpsprp, (x, y)), (_lprml, (x, y)), (_lprml, (xb, yb)),
@@ -163,8 +157,8 @@ def rs_distance(x0, y0, yaw0, x1, y1, yaw1, radius):
     return radius * rs_length_unit(x / radius, y / radius, phi)
 
 
-# --- scalar version (env.step computes one reward per step: numpy's per-call overhead made the
-# vectorized code ~0.9 ms per pose, more than the rest of the step). Same formulas, plain floats. ----
+# --- scalar version: env.step only needs one pose at a time, and numpy's overhead made that slower
+# than the rest of the step. Same formulas with plain floats. ----------------------------------------
 
 def _m2p(x):
     v = math.fmod(x, 2 * math.pi)
@@ -279,7 +273,7 @@ def _s_four(f, x, y, phi):
 
 
 def rs_length_unit_scalar(x, y, phi):
-    """rs_length_unit() for one pose (plain floats, ~20x faster than the array version on one pose)."""
+    """rs_length_unit() for a single pose, much faster than the array version for one value."""
     x, y, phi = float(x), float(y), float(phi)
     c, s = math.cos(phi), math.sin(phi)
     xb, yb = x * c + y * s, x * s - y * c

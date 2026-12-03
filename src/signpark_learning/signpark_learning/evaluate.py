@@ -1,8 +1,8 @@
 """Evaluate a trained policy in the 2D environment and plot trajectories.
 
-    ros2 run signpark_learning evaluate src/signpark_learning/policies/her_v1/best.zip
+    ros2 run signpark_learning evaluate src/signpark_learning/policies/her_v7/final.zip
     ros2 run signpark_learning evaluate <model.zip> --level 1 --episodes 50 --plot results/rl_eval.png
-    ros2 run signpark_learning evaluate --random --episodes 5 --plot /tmp/random.png   # env check
+    ros2 run signpark_learning evaluate --random --episodes 5 --plot /tmp/random.png   # random actions
 """
 from __future__ import annotations
 
